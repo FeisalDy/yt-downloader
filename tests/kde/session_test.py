@@ -83,6 +83,37 @@ def click(label):
     menu("Event", "isvu", str(ids[0]), "clicked", "s", "", "0", options=["--expect-reply=no"])
 
 
+def windows():
+    """The app's windows as KWin lists them for the desktop search."""
+    out = subprocess.run(["busctl", "--user", "--json=short", "call", "org.kde.KWin", "/WindowsRunner",
+                          "org.kde.krunner1", "Match", "s", "YT Downloader"],
+                         capture_output=True, text=True, timeout=10)
+    return [m for m in json.loads(out.stdout)["data"][0] if m[1] == "YT Downloader"] if out.stdout else []
+
+
+def in_kwin(javascript):
+    script = Path("/tmp/window.js")
+    script.write_text(javascript)
+    for method, *args in (("loadScript", "s", str(script)), ("start",), ("unloadScript", "s", str(script))):
+        subprocess.run(["busctl", "--user", "call", "org.kde.KWin", "/Scripting", "org.kde.kwin.Scripting",
+                        method, *args], capture_output=True, timeout=10, check=True)
+
+
+def close_window():
+    in_kwin('workspace.windowList().filter(w => w.caption == "YT Downloader").forEach(w => w.closeWindow())')
+
+
+def focus_test_window():
+    in_kwin(f"workspace.windowList().filter(w => w.pid == {os.getpid()}).forEach(w => workspace.activeWindow = w)")
+    check("test window gets focus back", pump(window.isActiveWindow))
+
+
+def memory():
+    status = Path(f"/proc/{downloader.pid}/smaps_rollup").read_text()
+    sizes = {line.split()[0]: int(line.split()[1]) / 1024 for line in status.splitlines()[1:]}
+    return f"PSS {sizes['Pss:']:.0f} MB, RSS {sizes['Rss:']:.0f} MB"
+
+
 def start(before_tray_check=lambda: None):
     global downloader
     downloader = subprocess.Popen([f"{BIN}/yt-downloader"],
@@ -147,6 +178,28 @@ expect_saved("Watching continues after an app froze",
              "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN")
 frozen.kill()
 
+check("no window is shown at start", not windows(), windows())
+print(f"INFO  memory before the window was ever open: {memory()}", flush=True)
+click("Open")
+check("Open in the tray menu shows the window", pump(lambda: len(windows()) == 1), windows())
+check("the window comes to the front", pump(lambda: not window.isActiveWindow()))
+pump(lambda: False, 1)
+print(f"INFO  memory with the window open: {memory()}", flush=True)
+focus_test_window()
+second = subprocess.run([f"{BIN}/yt-downloader"], timeout=10)
+check("a second start brings the window to the front", pump(lambda: not window.isActiveWindow()))
+check("a second start shows no second window", pump(lambda: len(windows()) == 1), windows())
+check("a second start ends by itself", second.returncode in (0, -15) and downloader.poll() is None, second.returncode)
+close_window()
+check("the window closes", pump(lambda: not windows()), windows())
+check("closing the window keeps the app running", downloader.poll() is None)
+pump(lambda: False, 2)
+print(f"INFO  memory with the window closed again: {memory()}", flush=True)
+focus_test_window()
+copy("https://youtu.be/AFTERCLOSED")
+expect_saved("Watching continues after the window is closed",
+             "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN", "AFTERCLOSED")
+
 shell = subprocess.Popen(["plasmashell"], env=os.environ | {"QT_QUICK_BACKEND": "software"},
                          stdout=subprocess.DEVNULL, stderr=open("/tmp/plasmashell.log", "w"))
 check("icon joins the Plasma tray that started after us",
@@ -154,14 +207,14 @@ check("icon joins the Plasma tray that started after us",
 pump(window.isActiveWindow)
 copy("https://www.youtube.com/shorts/DDDDDDDDDDD")
 expect_saved("short is saved with the full Plasma desktop running",
-             "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN", "DDDDDDDDDDD")
+             "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN", "AFTERCLOSED", "DDDDDDDDDDD")
 
 check("Klipper is running", pump(
     lambda: QDBusConnection.sessionBus().interface().isServiceRegistered("org.kde.klipper").value(), 20))
 link = "https://youtu.be/WITHKLIPPER"
 copy(link)
 expect_saved("link is saved with Klipper running", "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB",
-             "AFTERFROZEN", "DDDDDDDDDDD", "WITHKLIPPER")
+             "AFTERFROZEN", "AFTERCLOSED", "DDDDDDDDDDD", "WITHKLIPPER")
 before = saved()
 # klipper reads from this process, so give it time without blocking on a call to it
 pump(lambda: False, 2)

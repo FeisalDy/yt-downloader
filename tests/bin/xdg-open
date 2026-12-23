@@ -1,0 +1,3 @@
+#!/bin/sh
+# stands in for the desktop: leaves a mark next to whatever the app opens
+touch "$1.opened"

@@ -3,7 +3,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use yt_downloader::engine::download;
+use yt_downloader::engine::{self, Event};
+
+fn download(video_id: &str, folder: &Path) -> std::io::Result<PathBuf> {
+    engine::download(video_id, folder, |_| {})
+}
 
 fn empty_folder(name: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -76,4 +80,36 @@ fn a_failed_download_leaves_nothing_behind() {
 
     assert!(error.to_string().contains("unavailable"), "{error}");
     assert!(names_in(&folder).is_empty());
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn title_thumbnail_and_progress_are_reported_while_downloading() {
+    let folder = empty_folder("events");
+    let mut events = Vec::new();
+    engine::download("jNQXAC9IVRw", &folder, |event| {
+        // Started comes before anything exists
+        if event == Event::Started {
+            return events.push(event);
+        }
+        assert!(names_in(&folder).iter().all(|name| name == ".partial"), "{event:?} came too late");
+        events.push(event);
+    })
+    .unwrap();
+
+    assert_eq!(events[..2], [Event::Started, Event::Title("Me at the zoo".into())]);
+    let Event::Thumbnail(png) = &events[2] else { panic!("{:?}", events[2]) };
+    assert!(png.starts_with(b"\x89PNG"));
+    // the width in the PNG header
+    assert_eq!(png[16..20], 240u32.to_be_bytes());
+    let percents: Vec<_> = events[3..]
+        .iter()
+        .map(|event| match event {
+            Event::Progress(percent) => *percent,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(percents.len() > 3, "{percents:?}");
+    assert!(percents.is_sorted(), "{percents:?}");
+    assert!(*percents.last().unwrap() >= 95, "{percents:?}");
 }

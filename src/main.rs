@@ -1,9 +1,14 @@
+use std::cell::Cell;
 use std::error::Error;
 use std::sync::mpsc;
 use std::{process, thread};
 
+use iced::{Task, system};
+use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use rustix::process::{Signal, kill_current_process_group, setpgid};
+use yt_downloader::app::{App, Message, QueuedDownload};
 use yt_downloader::clipboard::Clipboard;
+use yt_downloader::instance::Instance;
 use yt_downloader::{engine, link, tray};
 
 fn main() {
@@ -18,28 +23,68 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
+    let Some(instance) = Instance::claim()? else {
+        return Ok(());
+    };
     let folder = dirs::download_dir()
         .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
         .ok_or("cannot find the home folder")?
         .join("YT Downloader");
-    let mut clipboard = Clipboard::connect()?;
-    let (downloads, queue) = mpsc::channel::<String>();
+    let data = dirs::data_dir().ok_or("cannot find the data folder")?.join("yt-downloader");
+    let clipboard = Clipboard::connect()?;
+    let (messages, inbox) = unbounded();
+    let (queue, queued) = mpsc::channel::<QueuedDownload>();
 
-    thread::spawn(|| tray::run(quit));
-    thread::spawn(move || {
-        for video_id in queue {
-            if let Err(e) = engine::download(&video_id, &folder) {
-                eprintln!("{video_id}: {e}");
+    let show_window = {
+        let messages = messages.clone();
+        move || send(&messages, Message::ShowWindow)
+    };
+    thread::spawn({
+        let show_window = show_window.clone();
+        move || instance.watch(show_window)
+    });
+    thread::spawn(|| tray::run(show_window, quit));
+    thread::spawn({
+        let messages = messages.clone();
+        move || {
+            for QueuedDownload { id, video_id } in queued {
+                let result = engine::download(&video_id, &folder, |event| {
+                    send(&messages, Message::Engine(id, event));
+                });
+                send(&messages, Message::Finished(id, result.map_err(|e| e.to_string())));
             }
         }
     });
+    thread::spawn(move || {
+        if let Err(e) = watch(clipboard, &messages) {
+            eprintln!("{e}");
+        }
+        quit();
+    });
 
+    // iced asks for a function it could call again, but calls it once
+    let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
+    let start = Cell::new(Some((App::load(data, queue), tasks)));
+    iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
+        .title("YT Downloader")
+        .theme(App::theme)
+        .subscription(|_| system::theme_changes().map(Message::SystemTheme))
+        .run()?;
+    Ok(())
+}
+
+fn watch(mut clipboard: Clipboard, messages: &UnboundedSender<Message>) -> Result<(), Box<dyn Error>> {
     while let Some(text) = clipboard.next_text()? {
         if let Some(video_id) = link::video_id(&text) {
-            downloads.send(video_id)?;
+            send(messages, Message::VideoLink(video_id));
         }
     }
     Ok(())
+}
+
+fn send(messages: &UnboundedSender<Message>, message: Message) {
+    // fails only while quitting
+    let _ = messages.unbounded_send(message);
 }
 
 fn quit() {
