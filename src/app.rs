@@ -15,7 +15,7 @@ use iced::theme::{self, Theme};
 use iced::{Center, Element, Fill, Size, Task, window};
 
 use crate::downloads::{Download, Downloads, Id, State};
-use crate::engine::{Cancel, Event, Quality};
+use crate::engine::{Cancel, Event, Format, Quality};
 use crate::folder_dialog;
 use crate::notifications::Notification;
 use crate::settings::{DOWNLOADS_AT_ONCE, Settings};
@@ -30,6 +30,7 @@ pub struct StartedDownload {
     pub id: Id,
     pub video_id: String,
     pub folder: PathBuf,
+    pub format: Format,
     pub quality: Quality,
     pub cancel: Cancel,
 }
@@ -63,6 +64,7 @@ pub enum Message {
     ChooseFolder,
     /// The folder dialog was answered, or closed without choosing.
     FolderChosen(Result<Option<PathBuf>, String>),
+    SetFormat(Format),
     SetQuality(Quality),
     SetDownloadsAtOnce(usize),
     SetQuitOnClose(bool),
@@ -74,8 +76,8 @@ pub struct App {
     settings: Settings,
     watching: Watching,
     engine: Sender<StartedDownload>,
-    // what the engine has yet to finish, also if cancelled, with the video of each
-    running: HashMap<Id, String>,
+    // what the engine has yet to finish, also if cancelled, with the video and format of each
+    running: HashMap<Id, (String, Format)>,
     notifier: Sender<Notification>,
     window: Option<window::Id>,
     section: Section,
@@ -112,12 +114,13 @@ impl App {
         app
     }
 
-    /// Starts queued Downloads up to the limit, with the settings of this moment.
+    /// Starts queued Downloads up to the limit, with the folder and quality set at this moment.
     fn start_queued(&mut self) {
         while self.running.len() < self.settings.downloads_at_once() {
-            // two Downloads of one video would write to the same partial file
+            // two Downloads of one video in one format would write to the same partial file
             let next = self.downloads.in_display_order().find(|d| {
-                matches!(d.state, State::Queued) && self.running.values().all(|running| *running != d.video_id)
+                matches!(d.state, State::Queued)
+                    && self.running.values().all(|(video_id, format)| (video_id, *format) != (&d.video_id, d.format))
             });
             let Some(id) = next.map(|d| d.id) else {
                 return;
@@ -130,10 +133,11 @@ impl App {
                 id,
                 video_id: download.video_id.clone(),
                 folder: download.folder.clone(),
+                format: download.format,
                 quality: self.settings.quality(),
                 cancel: download.cancel.clone(),
             };
-            self.running.insert(id, started.video_id.clone());
+            self.running.insert(id, (started.video_id.clone(), started.format));
             if self.engine.send(started).is_err() {
                 self.running.remove(&id);
                 self.fail(id, "The engine has stopped".into());
@@ -159,7 +163,7 @@ impl App {
             Message::SystemTheme(mode) => self.system_theme = mode,
             Message::VideoLink { video_id, copied } => {
                 if self.watching.reacts_to(copied) {
-                    self.downloads.add(video_id, self.settings.folder().to_owned());
+                    self.downloads.add(video_id, self.settings.format(), self.settings.folder().to_owned());
                     self.start_queued();
                 }
             }
@@ -232,6 +236,7 @@ impl App {
                 eprintln!("cannot show the folder dialog: {e}");
                 self.folder_error = Some("The folder dialog cannot be opened.".into());
             }
+            Message::SetFormat(format) => self.settings.set_format(format),
             Message::SetQuality(quality) => self.settings.set_quality(quality),
             Message::SetDownloadsAtOnce(limit) => {
                 self.settings.set_downloads_at_once(limit);
@@ -336,6 +341,8 @@ impl App {
         let folder = text(settings.folder().display().to_string()).wrapping(text::Wrapping::WordOrGlyph);
         let change = button(text("Change").size(14)).style(button::secondary).on_press(Message::ChooseFolder);
         let error = self.folder_error.as_ref().map(|error| text(error).size(14).style(text::danger));
+        let format = [("Video (MP4)", Format::Video), ("Audio only (M4A)", Format::Audio)]
+            .map(|(label, value)| choice(label, value, settings.format(), Message::SetFormat));
         let quality = [("720p", Quality::P720), ("1080p", Quality::P1080), ("Best", Quality::Best)]
             .map(|(label, value)| choice(label, value, settings.quality(), Message::SetQuality));
         let at_once = DOWNLOADS_AT_ONCE
@@ -345,6 +352,7 @@ impl App {
         let notify = toggler(settings.notify_finished()).on_toggle(Message::SetNotifyFinished);
         let rows = column![
             setting("Download folder", column![folder, change, error].spacing(8)),
+            setting("Format", row(format).spacing(8)),
             setting("Maximum quality", row(quality).spacing(8)),
             setting("Downloads at once", row(at_once).spacing(8)),
             setting("Close button", row(close).spacing(8)),

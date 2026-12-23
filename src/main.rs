@@ -57,10 +57,10 @@ fn run() -> Result<(), Box<dyn Error>> {
     thread::spawn({
         let messages = messages.clone();
         move || {
-            for StartedDownload { id, video_id, folder, quality, cancel } in started {
+            for StartedDownload { id, video_id, folder, format, quality, cancel } in started {
                 let messages = messages.clone();
                 thread::spawn(move || {
-                    let result = engine::download(&video_id, &folder, quality, &cancel, |event| {
+                    let result = engine::download(&video_id, &folder, format, quality, &cancel, |event| {
                         send(&messages, Message::Engine(id, event));
                     });
                     send(&messages, Message::Finished(id, result));

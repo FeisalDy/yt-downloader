@@ -5,7 +5,7 @@ use std::{fs, mem};
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{self, Cancel, Event};
+use crate::engine::{self, Cancel, Event, Format};
 use crate::storage;
 
 pub type Id = u64;
@@ -20,6 +20,7 @@ pub enum State {
 pub struct Download {
     pub id: Id,
     pub video_id: String,
+    pub format: Format,
     /// Where it is saved, with its partial file.
     pub folder: PathBuf,
     pub title: Option<String>,
@@ -48,6 +49,8 @@ impl Download {
 #[derive(Serialize, Deserialize)]
 struct Record {
     video_id: String,
+    #[serde(default)]
+    format: Format,
     title: Option<String>,
     file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -71,7 +74,11 @@ impl Downloads {
         let records: Vec<Record> = storage::read(&data.join("history.json"));
         let mut downloads = Self { data, list: Vec::new(), next_id: 0 };
         for record in records {
-            let id = downloads.push(record.video_id, record.folder.unwrap_or_else(|| default_folder.to_owned()));
+            let id = downloads.push(
+                record.video_id,
+                record.format,
+                record.folder.unwrap_or_else(|| default_folder.to_owned()),
+            );
             let thumbnail = downloads.stored_thumbnail(id);
             if let Some(download) = downloads.get_mut(id) {
                 download.title = record.title;
@@ -86,9 +93,11 @@ impl Downloads {
         // left behind if the app quit while cancelling
         let folders: BTreeSet<_> = downloads.list.iter().map(|d| d.folder.as_path()).chain([folder]).collect();
         for folder in folders {
-            engine::remove_partials_except(folder, |video_id| {
+            engine::remove_partials_except(folder, |name| {
                 downloads.list.iter().any(|d| {
-                    d.video_id == video_id && d.folder == folder && !matches!(d.state, State::Completed { .. })
+                    engine::partial_name(&d.video_id, d.format) == name
+                        && d.folder == folder
+                        && !matches!(d.state, State::Completed { .. })
                 })
             });
         }
@@ -96,17 +105,18 @@ impl Downloads {
     }
 
     /// Adds a queued Download.
-    pub fn add(&mut self, video_id: String, folder: PathBuf) {
-        self.push(video_id, folder);
+    pub fn add(&mut self, video_id: String, format: Format, folder: PathBuf) {
+        self.push(video_id, format, folder);
         self.save();
     }
 
-    fn push(&mut self, video_id: String, folder: PathBuf) -> Id {
+    fn push(&mut self, video_id: String, format: Format, folder: PathBuf) -> Id {
         let id = self.next_id;
         self.next_id += 1;
         self.list.push(Download {
             id,
             video_id,
+            format,
             folder,
             title: None,
             thumbnail: None,
@@ -122,7 +132,7 @@ impl Downloads {
     pub fn move_to(&mut self, id: Id, folder: &Path) {
         if let Some(download) = self.get_mut(id)
             && download.folder != folder
-            && !engine::has_partial(&download.folder, &download.video_id)
+            && !engine::has_partial(&download.folder, &download.video_id, download.format)
         {
             download.folder = folder.to_owned();
             self.save();
@@ -227,8 +237,9 @@ impl Downloads {
         if self.list.iter().all(|d| d.video_id != removed.video_id) {
             let _ = fs::remove_file(self.thumbnail_path(&removed.video_id));
         }
-        if self.list.iter().all(|d| (&d.video_id, &d.folder) != (&removed.video_id, &removed.folder)) {
-            engine::remove_partial(&removed.folder, &removed.video_id);
+        let partial = (&removed.video_id, removed.format, &removed.folder);
+        if self.list.iter().all(|d| (&d.video_id, d.format, &d.folder) != partial) {
+            engine::remove_partial(&removed.folder, &removed.video_id, removed.format);
         }
         self.save();
     }
@@ -254,6 +265,7 @@ impl Downloads {
                 };
                 Record {
                     video_id: d.video_id.clone(),
+                    format: d.format,
                     title: d.title.clone(),
                     file,
                     reason,

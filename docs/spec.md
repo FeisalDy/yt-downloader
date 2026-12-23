@@ -23,6 +23,7 @@ A personal desktop app that sits in the tray and downloads any YouTube video who
 ### Downloads
 
 - A Video Link starts a Download immediately, without confirmation. Downloads beyond the "Downloads at once" limit are queued.
+- A Download keeps the format that was set when its link was copied. Folder and quality are those set when it starts.
 - Quitting keeps queued and active Downloads; they resume on the next start.
 - Cancelling removes the partial file.
 - After a few automatic retries, a Download fails with a plain reason such as "private video" or "no internet".
