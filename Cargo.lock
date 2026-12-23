@@ -4051,6 +4051,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols-plasma",
  "wl-clipboard-rs",
+ "x11rb",
  "zbus",
 ]
 

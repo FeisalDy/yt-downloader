@@ -22,3 +22,12 @@ RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends plasma-desktop >/dev/null
 USER tester
 WORKDIR /home/tester
+
+FROM ubuntu:26.04 AS gnome
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      gnome-shell dbus dbus-user-session python3-pyqt6 qt6-wayland fonts-dejavu-core >/dev/null
+RUN useradd --create-home tester && install -d -m 700 -o tester /run/tester
+ENV XDG_RUNTIME_DIR=/run/tester XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland LANG=C.UTF-8
+USER tester
+WORKDIR /home/tester

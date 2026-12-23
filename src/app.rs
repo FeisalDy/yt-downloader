@@ -12,17 +12,20 @@ use iced::widget::{
 };
 use iced::futures::channel::oneshot;
 use iced::theme::{self, Theme};
-use iced::{Center, Element, Fill, Size, Task, window};
+use iced::{Center, Element, Fill, Size, Task, clipboard, window};
 
 use crate::downloads::{Download, Downloads, Id, State};
 use crate::engine::{Cancel, Event, Format, Quality};
 use crate::folder_dialog;
+use crate::link;
 use crate::notifications::{About, Notification};
 use crate::settings::{DOWNLOADS_AT_ONCE, Settings};
 use crate::watching::Watching;
 
 // a longer sleep would end late, because it does not count the time the computer is suspended
 const LONGEST_SLEEP: Duration = Duration::from_secs(5);
+const CLIPBOARD_TRIES: u32 = 10;
+const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// A Download handed to the engine.
 #[derive(Debug)]
@@ -46,6 +49,9 @@ pub enum Section {
 pub enum Message {
     ShowWindow,
     WindowClosed(window::Id),
+    WindowFocused(window::Id),
+    /// What was in the clipboard when the window was opened.
+    ClipboardChecked(Option<String>),
     ShowSection(Section),
     SystemTheme(theme::Mode),
     VideoLink { video_id: String, copied: Instant },
@@ -82,6 +88,12 @@ pub struct App {
     running: HashMap<Id, (String, Format)>,
     notifier: Sender<Notification>,
     window: Option<window::Id>,
+    // if not, the clipboard is checked when the window is opened
+    sees_copies: bool,
+    // the window that was opened but has not had the focus yet, which reading the clipboard needs
+    unchecked_window: Option<window::Id>,
+    // the video whose link was found at the last check
+    checked_video: Option<String>,
     section: Section,
     folder_error: Option<String>,
     system_theme: theme::Mode,
@@ -90,9 +102,11 @@ pub struct App {
 impl App {
     /// Starts with the history and settings found in the `data` folder. Downloads are sent to `engine`
     /// when it is their turn, unfinished ones from the last run first. `tray` is told whether Watching is Paused, and `notifier` what to tell the user.
+    /// `sees_copies` is whether Video Links are reported as they are copied.
     pub fn load(
         data: PathBuf,
         default_folder: PathBuf,
+        sees_copies: bool,
         engine: Sender<StartedDownload>,
         tray: Sender<bool>,
         notifier: Sender<Notification>,
@@ -108,6 +122,9 @@ impl App {
             running: HashMap::new(),
             notifier,
             window: None,
+            sees_copies,
+            unchecked_window: None,
+            checked_video: None,
             section: Section::Downloads,
             folder_error: None,
             system_theme: theme::Mode::None,
@@ -168,6 +185,24 @@ impl App {
                     self.window = None;
                     if self.settings.quit_on_close() {
                         return iced::exit();
+                    }
+                }
+            }
+            Message::WindowFocused(id) => {
+                if self.unchecked_window.take_if(|unchecked| *unchecked == id).is_some() {
+                    return read_clipboard(CLIPBOARD_TRIES).map(Message::ClipboardChecked);
+                }
+            }
+            Message::ClipboardChecked(None) => {}
+            Message::ClipboardChecked(Some(text)) => {
+                let video = link::video_id(&text);
+                // the same link still being there does not mean that it was copied again
+                if video != self.checked_video {
+                    self.checked_video.clone_from(&video);
+                    if let Some(video_id) = video
+                        && !self.watching.is_paused()
+                    {
+                        self.add_unless_duplicate(video_id, self.settings.format(), false);
                     }
                 }
             }
@@ -330,6 +365,9 @@ impl App {
             },
             ..Default::default()
         });
+        if !self.sees_copies {
+            self.unchecked_window = Some(id);
+        }
         // closing a window the user has already closed does nothing
         let previous = self.window.replace(id).map_or(Task::none(), window::close);
         Task::batch([opened.discard(), previous])
@@ -358,7 +396,11 @@ impl App {
             choice("Settings", Section::Settings, self.section, Message::ShowSection),
         ]
         .spacing(8);
-        let top = column![container(watching).id("watching"), sections].spacing(16);
+        let limitation = (!self.sees_copies).then(|| {
+            text("This desktop does not let apps see what you copy in the background. After copying a link, open this window again to download it.")
+                .size(14)
+        });
+        let top = column![container(watching).id("watching"), limitation, sections].spacing(16);
         let section = match self.section {
             Section::Downloads => self.view_downloads(),
             Section::Settings => self.view_settings(),
@@ -402,6 +444,17 @@ impl App {
         ];
         scrollable(rows.spacing(20).padding([0, 20])).width(Fill).height(Fill).into()
     }
+}
+
+/// Reads the clipboard for a window that just got the focus. Tries again if there is nothing, because
+/// iced can learn about the focus before its clipboard does.
+fn read_clipboard(tries: u32) -> Task<Option<String>> {
+    clipboard::read().then(move |text| {
+        if text.is_some() || tries <= 1 {
+            return Task::done(text);
+        }
+        on_thread(|| thread::sleep(CLIPBOARD_RETRY_DELAY)).then(move |()| read_clipboard(tries - 1))
+    })
 }
 
 /// Does something that takes long without holding up the window.

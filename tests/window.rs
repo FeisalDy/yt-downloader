@@ -25,10 +25,19 @@ struct Running {
 }
 
 fn start(data: &Path) -> Running {
+    start_on_desktop(data, true)
+}
+
+/// Starts on a desktop like GNOME on Wayland, where only the focused app can read the clipboard.
+fn start_without_seeing_copies(data: &Path) -> Running {
+    start_on_desktop(data, false)
+}
+
+fn start_on_desktop(data: &Path, sees_copies: bool) -> Running {
     let (engine, started) = mpsc::channel();
     let (tray, paused) = mpsc::channel();
     let (notifier, notifications) = mpsc::channel();
-    let app = App::load(data.to_owned(), data.join("videos"), engine, tray, notifier);
+    let app = App::load(data.to_owned(), data.join("videos"), sees_copies, engine, tray, notifier);
     Running { app, started, paused, notifications }
 }
 
@@ -91,6 +100,31 @@ impl Running {
             }
         }
         panic!("no window was opened");
+    }
+
+    /// Opens the window and gives it the focus. `clipboard` has what each attempt to read it gets.
+    /// Returns how many attempts were made.
+    fn open_window_with(&mut self, clipboard: &[Option<&str>]) -> usize {
+        let id = self.open_window();
+        self.focus(id, clipboard)
+    }
+
+    fn focus(&mut self, id: window::Id, clipboard: &[Option<&str>]) -> usize {
+        let Some(mut actions) = task::into_stream(self.app.update(Message::WindowFocused(id))) else {
+            return 0;
+        };
+        let mut reads = 0;
+        while let Some(action) = block_on(actions.next()) {
+            match action {
+                Action::Clipboard(iced_test::runtime::clipboard::Action::Read { channel, .. }) => {
+                    channel.send(clipboard[reads].map(Into::into)).unwrap();
+                    reads += 1;
+                }
+                Action::Output(message) => self.send(message),
+                _ => {}
+            }
+        }
+        reads
     }
 
     fn click_watching_switch(&mut self) {
@@ -1031,4 +1065,64 @@ fn a_queued_download_that_became_a_duplicate_is_skipped_at_its_turn() {
     let last = running.notifications.try_iter().last();
     assert!(matches!(last, Some(Notification::Show { text, .. }) if text == "Already downloaded"));
     assert!(!running.shows("Queued"));
+}
+
+#[test]
+fn opening_the_window_downloads_the_link_in_the_clipboard_where_copies_are_not_seen() {
+    let mut running = start_without_seeing_copies(&empty_folder("check"));
+    let id = running.open_window();
+    assert_eq!(running.focus(id, &[Some("https://youtu.be/AAAAAAAAAAA")]), 1);
+    assert_eq!(running.started_ids(), ["AAAAAAAAAAA"]);
+
+    // only opening counts, not every time the window gets the focus
+    assert_eq!(running.focus(id, &[]), 0);
+}
+
+#[test]
+fn the_clipboard_is_read_again_when_it_is_not_ready_at_first() {
+    let mut running = start_without_seeing_copies(&empty_folder("check-late"));
+    assert_eq!(running.open_window_with(&[None, None, Some("https://youtu.be/AAAAAAAAAAA")]), 3);
+    assert_eq!(running.started_ids(), ["AAAAAAAAAAA"]);
+
+    assert_eq!(running.open_window_with(&[None; 10]), 10);
+}
+
+#[test]
+fn a_link_still_in_the_clipboard_is_not_a_new_copy() {
+    let mut running = start_without_seeing_copies(&empty_folder("check-again"));
+    let link = Some("https://youtu.be/AAAAAAAAAAA");
+    running.open_window_with(&[link]);
+    assert_eq!(running.started_ids(), ["AAAAAAAAAAA"]);
+    running.click("Cancel");
+
+    running.open_window_with(&[link]);
+    assert!(running.notifications.try_iter().all(|n| matches!(n, Notification::Close(_))));
+    assert!(!running.shows("Queued"));
+
+    running.open_window_with(&[Some("other text")]);
+    running.open_window_with(&[link]);
+    assert!(running.shows("Queued"));
+}
+
+#[test]
+fn a_link_in_the_clipboard_while_paused_is_ignored_even_after_resuming() {
+    let mut running = start_without_seeing_copies(&empty_folder("check-paused"));
+    running.click_watching_switch();
+    running.open_window_with(&[Some("https://youtu.be/AAAAAAAAAAA")]);
+    running.click_watching_switch();
+    running.open_window_with(&[Some("https://youtu.be/AAAAAAAAAAA")]);
+    assert!(running.started_ids().is_empty());
+
+    running.open_window_with(&[Some("https://youtu.be/BBBBBBBBBBB")]);
+    assert_eq!(running.started_ids(), ["BBBBBBBBBBB"]);
+}
+
+#[test]
+fn the_window_explains_the_limitation_only_where_copies_are_not_seen() {
+    let explanation = "This desktop does not let apps see what you copy in the background. After copying a link, open this window again to download it.";
+    assert!(start_without_seeing_copies(&empty_folder("limited")).shows(explanation));
+
+    let mut running = start(&empty_folder("unlimited"));
+    assert!(!running.shows(explanation));
+    assert_eq!(running.open_window_with(&[]), 0);
 }

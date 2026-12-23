@@ -1,3 +1,4 @@
+use std::env;
 use std::error::Error;
 use std::io::{self, Read};
 use std::sync::mpsc;
@@ -6,6 +7,8 @@ use std::time::{Duration, Instant};
 
 use wl_clipboard_rs::paste::{self, Seat, get_mime_types};
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
+
+mod x11;
 
 const TEXT_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 const MAX_LINK_BYTES: u64 = 4096;
@@ -20,13 +23,23 @@ pub struct CopiedText {
 }
 
 /// Reports text copied after `connect`, whichever app has focus.
-pub struct Clipboard {
-    watcher: Watcher,
+pub enum Clipboard {
+    Wayland(Watcher),
+    X11(x11::Watcher),
 }
 
 impl Clipboard {
-    pub fn connect() -> Result<Self, Box<dyn Error>> {
-        let mut watcher = Watcher::new(ClipboardType::Regular, Seat::Unspecified)?;
+    /// Returns `None` on a desktop that only lets the focused app read the clipboard, like GNOME on Wayland.
+    pub fn connect() -> Result<Option<Self>, Box<dyn Error>> {
+        // the same choice as the window makes
+        let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
+        if !is_set("WAYLAND_DISPLAY") && !is_set("WAYLAND_SOCKET") {
+            return Ok(Some(Self::X11(x11::Watcher::connect()?)));
+        }
+        let mut watcher = match Watcher::new(ClipboardType::Regular, Seat::Unspecified) {
+            Err(paste::Error::MissingProtocol { .. }) => return Ok(None),
+            watcher => watcher?,
+        };
 
         // the first event is whatever was copied before we started; kwin sends none if that is nothing
         match get_mime_types(paste::ClipboardType::Regular, Seat::Unspecified) {
@@ -36,12 +49,16 @@ impl Clipboard {
                 watcher.next_event()?;
             }
         }
-        Ok(Self { watcher })
+        Ok(Some(Self::Wayland(watcher)))
     }
 
     /// Waits for the next copied text. Returns `None` when the desktop session ends.
     pub fn next_text(&mut self) -> Result<Option<CopiedText>, Box<dyn Error>> {
-        while let Some(event) = self.watcher.next_event()? {
+        let watcher = match self {
+            Self::Wayland(watcher) => watcher,
+            Self::X11(watcher) => return watcher.next_text().map(Some),
+        };
+        while let Some(event) = watcher.next_event()? {
             let copied = Instant::now();
             let ClipboardEvent::Changed { mime_types, mut offer, .. } = event else {
                 continue;
