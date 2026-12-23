@@ -1099,9 +1099,12 @@ fn a_link_still_in_the_clipboard_is_not_a_new_copy() {
     assert!(running.notifications.try_iter().all(|n| matches!(n, Notification::Close(_))));
     assert!(!running.shows("Queued"));
 
-    running.open_window_with(&[Some("other text")]);
-    running.open_window_with(&[link]);
-    assert!(running.shows("Queued"));
+    for other in [&[Some("other text")][..], &[None; 10]] {
+        running.open_window_with(other);
+        running.open_window_with(&[link]);
+        assert!(running.shows("Queued"));
+        running.click("Cancel");
+    }
 }
 
 #[test]

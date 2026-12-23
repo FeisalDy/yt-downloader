@@ -21,7 +21,7 @@ cargo_in_docker() {
 # runs a command in the image of a desktop, which has to print that the test passed
 session() {
   local out
-  out=$(timeout 90 docker run --rm --init --cap-add SYS_NICE -v "$PWD:/app:ro" "yt-downloader-$1:$tag" bash -c "$2") || true
+  out=$(timeout 120 docker run --rm --init --cap-add SYS_NICE -v "$PWD:/app:ro" "yt-downloader-$1:$tag" bash -c "$2") || true
   echo "$out"
   grep -q "^RESULT PASSED" <<<"$out"
 }
@@ -49,11 +49,18 @@ gnome_session() {
   session gnome 'dbus-run-session -- /app/tests/gnome/session.sh'
 }
 
+# one after another, because they start too slowly for the tests when they share the processor
+desktops() {
+  local failed=0
+  for desktop in kde x11 gnome; do
+    [[ ${1:-$desktop} != "$desktop" ]] || "${desktop}_session" || failed=1
+  done
+  return $failed
+}
+
 cargo_in_docker build -q --release --bins --examples --tests
 pids=()
-for desktop in kde x11 gnome; do
-  [[ ${1:-$desktop} == "$desktop" ]] && { "${desktop}_session" & pids+=($!); }
-done
+[[ ${1:-} != cargo ]] && { desktops "$@" & pids+=($!); }
 [[ ${1:-cargo} == cargo ]] && { cargo_in_docker test -q --release --lib --test window --test yt_dlp --test engine -- --include-ignored & pids+=($!); }
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done

@@ -89,12 +89,12 @@ def expect_saved(name, *new):
 
 
 end = time.monotonic() + 20
-while shell("imports.ui.main.layoutManager._startingUp") is not False and time.monotonic() < end:
+while shell("Main.layoutManager._startingUp") is not False and time.monotonic() < end:
     time.sleep(0.1)
 # without a keyboard no window gets the focus
 shell("global.keyboard = imports.gi.Clutter.get_default_backend().get_default_seat()"
       ".create_virtual_device(imports.gi.Clutter.InputDeviceType.KEYBOARD_DEVICE);"
-      "imports.ui.main.overview.hide(); null")
+      "Main.overview.hide(); null")
 app = QApplication(sys.argv)
 window = QLineEdit()
 window.show()

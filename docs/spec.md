@@ -92,7 +92,7 @@ Open, Pause (three options) or Resume, Quit.
 
 - **UI:** Iced, pinned version, software renderer, daemon mode. See `docs/adr/0001-iced-for-the-desktop-ui.md`.
 - **Clipboard on KDE Wayland:** the `ext-data-control-v1` protocol, which reports changes without window focus.
-- **Clipboard on X11:** the XFixes extension reports every copy. The same text from another app than before is ignored, because clipboard managers put text back as their own.
+- **Clipboard on X11:** the XFixes extension reports every copy. Clipboard managers put text back as their own, so text seen before is ignored when it comes from the clipboard manager, or from another app after the one that had it closed.
 - **Clipboard on GNOME Wayland:** read through the window once it has the focus. This applies to every Wayland desktop without a data control protocol, not to GNOME by name.
 - **Folder dialog on Linux:** the desktop's own, through its portal (`org.freedesktop.portal.FileChooser`), so the `.deb` has to depend on `xdg-desktop-portal`.
 - **Tray on Linux:** StatusNotifierItem through `ksni`, avoiding GTK. Registration retries, because at login KDE's tray service may not be ready yet.

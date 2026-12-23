@@ -20,9 +20,9 @@ x11 = ctypes.CDLL("libX11.so.6")
 x11.XOpenDisplay.restype = ctypes.c_void_p
 display = ctypes.c_void_p(x11.XOpenDisplay(None))
 x11.XDefaultRootWindow.restype = ctypes.c_ulong
-# a window can close while it is asked for its name
 xtest = ctypes.CDLL("libXtst.so.6")
 LEFT_CTRL, C = 37, 54
+# a window can close while it is asked for its name
 ignore_errors = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda *_: 0)
 x11.XSetErrorHandler(ignore_errors)
 
@@ -79,6 +79,12 @@ def copy_elsewhere(text, *how):
     return process
 
 
+def put_back(manager):
+    manager.stdin.write("\n")
+    manager.stdin.flush()
+    check("a clipboard manager puts the text back", manager.stdout.readline() == "copied\n")
+
+
 expected = []
 
 
@@ -100,9 +106,13 @@ def start():
     return process
 
 
-copy("https://youtu.be/BEFORESTART")
+early_manager = copy_elsewhere("https://youtu.be/BEFORESTART", "later")
+early = copy_elsewhere("https://youtu.be/BEFORESTART")
 downloader = start()
 check("the app runs without a tray", downloader.poll() is None)
+early.kill()
+put_back(early_manager)
+expect_saved("link from before the start is not a new copy when put back")
 copy("https://youtu.be/AAAAAAAAAAA")
 expect_saved("link copied before start is ignored, new link is saved", "AAAAAAAAAAA")
 copy("just some text")
@@ -121,9 +131,7 @@ expect_saved("link copied in another app is saved", "OTHERAPP001")
 other.kill()
 (FOLDER / "OTHERAPP001 [1080p].mp4").unlink()
 expected.remove("OTHERAPP001 [1080p].mp4")
-manager.stdin.write("\n")
-manager.stdin.flush()
-check("a clipboard manager puts the text back", manager.stdout.readline() == "copied\n")
+put_back(manager)
 expect_saved("text put back by a clipboard manager is not a new copy")
 manager.kill()
 
@@ -132,6 +140,11 @@ expect_saved("link is saved", "AGAINAGAIN1")
 (FOLDER / "AGAINAGAIN1 [1080p].mp4").unlink()
 copy("https://youtu.be/AGAINAGAIN1")
 expect_saved("the same link copied again is noticed")
+
+(FOLDER / "AGAINAGAIN1 [1080p].mp4").unlink()
+other = copy_elsewhere("https://youtu.be/AGAINAGAIN1")
+expect_saved("so is the same link copied in another app")
+other.kill()
 
 check("no window is shown at start", windows() == 0, windows())
 second = subprocess.run([f"{BIN}/yt-downloader"], timeout=10)

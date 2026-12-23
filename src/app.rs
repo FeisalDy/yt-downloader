@@ -193,9 +193,8 @@ impl App {
                     return read_clipboard(CLIPBOARD_TRIES).map(Message::ClipboardChecked);
                 }
             }
-            Message::ClipboardChecked(None) => {}
-            Message::ClipboardChecked(Some(text)) => {
-                let video = link::video_id(&text);
+            Message::ClipboardChecked(text) => {
+                let video = text.and_then(|text| link::video_id(&text));
                 // the same link still being there does not mean that it was copied again
                 if video != self.checked_video {
                     self.checked_video.clone_from(&video);
