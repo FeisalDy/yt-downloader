@@ -47,8 +47,8 @@ impl Download {
     }
 }
 
-/// What copying a link again would repeat.
-pub struct Duplicate {
+/// The Download that a Duplicate would repeat.
+pub struct Repeated {
     pub name: String,
     pub unfinished: bool,
     pub same_quality: bool,
@@ -141,11 +141,18 @@ impl Downloads {
         id
     }
 
-    /// Finds what a link would repeat, preferably at the same quality. A deleted file does not count.
-    pub fn duplicate(&self, video_id: &str, format: Format, quality: Quality) -> Option<Duplicate> {
+    /// Finds what downloading a video would repeat, preferably a file at the same quality. Deleted files
+    /// do not count, and neither does the Download `except`.
+    pub fn duplicate(
+        &self,
+        video_id: &str,
+        format: Format,
+        quality: Quality,
+        except: Option<Id>,
+    ) -> Option<Repeated> {
         self.list
             .iter()
-            .filter(|d| d.video_id == video_id && d.format == format)
+            .filter(|d| d.video_id == video_id && d.format == format && Some(d.id) != except)
             .filter(|d| match &d.state {
                 State::Queued | State::Active { .. } => true,
                 State::Completed { file } => file.exists(),
@@ -160,13 +167,13 @@ impl Downloads {
                     // one that has yet to start will use the current setting
                     None => unfinished,
                 };
-                Duplicate { name: d.name(), unfinished, same_quality }
+                Repeated { name: d.name(), unfinished, same_quality }
             })
-            .max_by_key(|d| (d.same_quality, d.unfinished))
+            .max_by_key(|d| (d.same_quality, !d.unfinished))
     }
 
-    /// Has to be called when a Download starts. It goes to `folder`, unless it continues from a partial
-    /// file in the folder it had before.
+    /// Has to be called when a Download starts, with the quality setting it uses. It goes to
+    /// `folder`, unless it continues from a partial file in the folder it had before.
     pub fn start(&mut self, id: Id, folder: &Path, quality: Quality) {
         let Some(download) = self.get_mut(id) else {
             return;

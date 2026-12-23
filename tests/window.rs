@@ -1006,3 +1006,29 @@ fn a_completed_download_from_before_its_quality_was_stored_is_asked_about() {
     assert!(running.ignores("AAAAAAAAAAA"));
     assert_eq!(running.notified().2, ["Download again"]);
 }
+
+#[test]
+fn a_queued_download_that_became_a_duplicate_is_skipped_at_its_turn() {
+    let data = empty_folder("duplicate-at-start");
+    let file = data.join("video.mp4");
+    fs::write(&file, "video").unwrap();
+    let mut running = start(&data);
+    running.copy("AAAAAAAAAAA");
+    running.send(Message::SetQuality(Quality::P720));
+    running.send_link("AAAAAAAAAAA", Instant::now());
+    running.press("Download again");
+    running.send_link("BBBBBBBBBBB", Instant::now());
+
+    // the first one continues at the quality set now, which is what the second one was for
+    let mut running = start(&data);
+    let first = running.started.try_recv().unwrap();
+    assert_eq!((first.video_id.as_str(), first.quality), ("AAAAAAAAAAA", Quality::P720));
+    running.send(Message::SetNotifyFinished(false));
+    running.send(Message::Finished(first.id, Ok(file)));
+    let next = running.started.try_recv().unwrap();
+    assert_eq!(next.video_id, "BBBBBBBBBBB");
+    running.send(Message::Engine(next.id, Event::Started));
+    let last = running.notifications.try_iter().last();
+    assert!(matches!(last, Some(Notification::Show { text, .. }) if text == "Already downloaded"));
+    assert!(!running.shows("Queued"));
+}

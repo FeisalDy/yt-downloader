@@ -38,7 +38,7 @@ A personal desktop app that sits in the tray and downloads any YouTube video who
 | Other format | Downloaded |
 | Completed, but file deleted | Downloaded |
 
-Audio has no quality setting, so copying it again is always the first case.
+The quality setting does not apply to audio, so a different one counts as the same. A queued Download is checked again when it starts, and skipped if a file at the quality set by then already exists.
 
 ### Files
 
