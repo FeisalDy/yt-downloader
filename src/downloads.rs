@@ -1,6 +1,5 @@
-use std::io;
 use std::path::{Path, PathBuf};
-use std::fs;
+use std::{fs, io, mem};
 
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
@@ -23,6 +22,18 @@ pub struct Download {
     pub thumbnail: Option<image::Handle>,
     pub state: State,
     pub cancel: Cancel,
+    /// Whether the user was told that it started.
+    pub announced: bool,
+}
+
+impl Download {
+    /// The title, or the link until that is known.
+    pub fn name(&self) -> String {
+        match &self.title {
+            Some(title) => title.clone(),
+            None => format!("youtu.be/{}", self.video_id),
+        }
+    }
 }
 
 /// A Download as it is stored on disk. Without a file or reason it is unfinished.
@@ -91,8 +102,14 @@ impl Downloads {
             thumbnail: None,
             state: State::Queued,
             cancel: Cancel::default(),
+            announced: false,
         });
         id
+    }
+
+    /// Returns whether this is the first time the user is told that the Download started.
+    pub fn announce(&mut self, id: Id) -> bool {
+        self.get_mut(id).is_some_and(|d| !mem::replace(&mut d.announced, true))
     }
 
     /// Puts a failed Download at the end of the queue.
@@ -100,6 +117,7 @@ impl Downloads {
         if let Some(index) = self.list.iter().position(|d| d.id == id) {
             let mut download = self.list.remove(index);
             download.state = State::Queued;
+            download.announced = false;
             self.list.push(download);
             self.save();
         }
@@ -107,7 +125,10 @@ impl Downloads {
 
     /// Stops an unfinished Download and takes it off the list.
     pub fn cancel(&mut self, id: Id) {
-        if let Some(download) = self.get(id) {
+        // a notification can still offer to cancel when the Download has just ended
+        if let Some(download) = self.get(id)
+            && matches!(download.state, State::Queued | State::Active { .. })
+        {
             download.cancel.cancel();
             self.remove(id);
         }

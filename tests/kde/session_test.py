@@ -11,6 +11,7 @@ from PyQt6.QtWidgets import QApplication, QLineEdit
 
 BIN = "/app/target/release"
 STAND_IN = "/app/tests/kde/bin"
+STAND_IN_DESKTOP = "/app/tests/bin"
 FOLDER = Path.home() / "Downloads/YT Downloader"
 app = QApplication(sys.argv)
 window = QLineEdit()
@@ -132,7 +133,7 @@ def memory():
 def start(before_tray_check=lambda: None):
     global downloader
     downloader = subprocess.Popen([f"{BIN}/yt-downloader"],
-                                  env=os.environ | {"PATH": f"{STAND_IN}:{os.environ['PATH']}"})
+                                  env=os.environ | {"PATH": f"{STAND_IN}:{STAND_IN_DESKTOP}:{os.environ['PATH']}"})
     before_tray_check()
     check("tray icon appears", pump(tray_item, 10))
 
@@ -157,6 +158,43 @@ def engine_processes():
         if f"{STAND_IN}/yt-dlp" in command or command.startswith("sleep 1000"):
             found.append(command)
     return found
+
+
+def notification(title, text):
+    """The number Plasma gave to a notification of the app, and the ids of its buttons by label."""
+    messages = []
+    for line in BUS_LOG.read_text().splitlines():
+        try:
+            messages.append(json.loads(line))
+        except json.JSONDecodeError:
+            pass  # still being written
+    for call in messages:
+        if call.get("member") != "Notify" or call["type"] != "method_call":
+            continue
+        name, _, _, summary, body, actions, *_ = call["payload"]["data"]
+        if (name, summary, body) != ("YT Downloader", title, text):
+            continue
+        for reply in messages:
+            if reply["type"] == "method_return" and (reply["destination"], reply["reply_cookie"]) == (
+                    call["sender"], call["cookie"]):
+                return reply["payload"]["data"][0], dict(zip(actions[1::2], actions[::2]))
+    return None
+
+
+def expect_notification(title, text, *buttons):
+    pump(lambda: notification(title, text))
+    number, found = notification(title, text) or (None, {})
+    check(f"notification: {title}, {text}", number and list(found) == list(buttons), (number, found))
+    return number, found
+
+
+def press(shown, button):
+    """Has Plasma report the button as pressed, the way its own popups do."""
+    number, buttons = shown
+    out = subprocess.run(["busctl", "--user", "call", "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+                          "org.kde.NotificationManager", "InvokeAction", "us", str(number), buttons.get(button, "")],
+                         capture_output=True, text=True, timeout=10)
+    check(f"Plasma accepts pressing {button}", out.returncode == 0, out.stderr)
 
 
 def start_tray_service_late():
@@ -280,6 +318,37 @@ expect_saved("unfinished Downloads continue after a restart, and one that fails 
              "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN", "AFTERCLOSED", "DDDDDDDDDDD",
              "WITHKLIPPER", "SLOWSLOWSLO", "FLAKYFLAKYF", timeout=15)
 
-for process in (downloader, shell, kded):
+BUS_LOG = Path("/tmp/notifications.log")
+monitor = subprocess.Popen(["busctl", "--user", "--json=short", "monitor", "org.freedesktop.Notifications"],
+                           stdout=BUS_LOG.open("w"), stderr=subprocess.DEVNULL)
+pump(lambda: False, 1)
+check("no window is open while notifications are tested", not windows(), windows())
+before = saved()
+copy("https://youtu.be/SLOWCANCEL1")
+started = expect_notification("Video SLOWCANCEL1", "Download started", "Cancel", "Pause 1 hour")
+check("the Download runs until cancelled", (FOLDER / ".partial/SLOWCANCEL1/SLOWCANCEL1.part").exists())
+press(started, "Cancel")
+check("Cancel in the notification stops the engine", pump(lambda: not engine_processes()), engine_processes())
+check("Cancel in the notification removes the partial file", pump(lambda: saved() == before), saved())
+
+copy("https://youtu.be/BRIEFPAUSED")
+started = expect_notification("Video BRIEFPAUSED", "Download started", "Cancel", "Pause 1 hour")
+press(started, "Pause 1 hour")
+check("Pause 1 hour in the notification pauses Watching", offers(*PAUSED_MENU), menu_items())
+check("the Download goes on while Paused", engine_processes() and "BRIEFPAUSED [1080p].mp4" not in saved(), saved())
+copy("https://youtu.be/PAUSEDBYBTN")
+finished = expect_notification("Video BRIEFPAUSED", "Download finished", "Open folder")
+press(finished, "Open folder")
+check("Open folder in the notification opens the folder",
+      pump((FOLDER.parent / f"{FOLDER.name}.opened").exists))
+check("only the Download from before the pause is saved",
+      saved() == sorted([*before, "BRIEFPAUSED [1080p].mp4"]), saved())
+click("Resume")
+check("the tray menu offers to pause after the notification paused", offers(*WATCHING_MENU), menu_items())
+
+copy("https://youtu.be/PRIVATEVIDE")
+expect_notification("youtu.be/PRIVATEVIDE", "Download failed: This video is private")
+
+for process in (monitor, downloader, shell, kded):
     process.terminate()
 print(f"RESULT {'FAILED' if failures else 'PASSED'} ({failures} failures)", flush=True)

@@ -107,7 +107,7 @@ Each step must work before the next one starts.
 ## Unverified
 
 - Clipboard detection and the tray icon work in the KDE sandbox, but have not been tried on a real KDE machine or with links copied from a browser.
-- Notification buttons need checking on both KDE and Windows (step 4).
+- Notification buttons work in the KDE sandbox, where the test has Plasma report the press. Real mouse clicks and Windows are untried (step 4).
 - Windows Smart App Control has no per-app exception and may block the unsigned app, yt-dlp or ffmpeg (step 6).
 
 ## Not in v1

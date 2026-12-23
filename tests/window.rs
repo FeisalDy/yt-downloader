@@ -12,17 +12,21 @@ use iced_test::runtime::{Action, task};
 use iced_test::{selector, simulator};
 use yt_downloader::app::{App, Message, QueuedDownload};
 use yt_downloader::engine::Event;
+use yt_downloader::notifications::Notification;
 
 struct Running {
     app: App,
     queued: Receiver<QueuedDownload>,
     paused: Receiver<bool>,
+    notifications: Receiver<Notification>,
 }
 
 fn start(data: &Path) -> Running {
     let (queue, queued) = mpsc::channel();
     let (tray, paused) = mpsc::channel();
-    Running { app: App::load(data.to_owned(), &data.join("videos"), queue, tray), queued, paused }
+    let (notifier, notifications) = mpsc::channel();
+    let app = App::load(data.to_owned(), &data.join("videos"), queue, tray, notifier);
+    Running { app, queued, paused, notifications }
 }
 
 impl Running {
@@ -47,6 +51,24 @@ impl Running {
     /// What the tray was last told.
     fn tray_is_paused(&self) -> bool {
         self.paused.try_iter().last().unwrap()
+    }
+
+    /// The title, text and button labels of the only new notification.
+    fn notified(&self) -> (String, String, Vec<&'static str>) {
+        let mut new = self.notifications.try_iter();
+        let (Some(Notification::Show { title, text, buttons, .. }), None) = (new.next(), new.next()) else {
+            panic!("expected one new notification");
+        };
+        (title, text, buttons.into_iter().map(|(label, _)| label).collect())
+    }
+
+    /// Presses a button of the last notification.
+    fn press(&mut self, button: &str) {
+        let Some(Notification::Show { buttons, .. }) = self.notifications.try_iter().last() else {
+            panic!("no notification is shown");
+        };
+        let (_, message) = buttons.into_iter().find(|(label, _)| *label == button).unwrap();
+        self.send(message);
     }
 
     fn click_watching_switch(&mut self) {
@@ -426,4 +448,111 @@ fn pausing_leaves_active_and_queued_downloads_alone() {
     // also when the app restarts while Paused
     let continued: Vec<_> = start(&data).queued.try_iter().map(|download| download.video_id).collect();
     assert_eq!(continued, ["AAAAAAAAAAA", "BBBBBBBBBBB"]);
+}
+
+#[test]
+fn a_started_download_is_announced_once_with_its_title() {
+    let mut running = start(&empty_folder("notify-started"));
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(download.id, Event::Started));
+    assert!(running.notifications.try_recv().is_err());
+
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+    let buttons = vec!["Cancel", "Pause 1 hour"];
+    assert_eq!(running.notified(), ("Me at the zoo".into(), "Download started".into(), buttons));
+
+    // the engine tries again by itself
+    running.send(Message::Engine(download.id, Event::Started));
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+    assert!(running.notifications.try_recv().is_err());
+}
+
+#[test]
+fn cancel_in_the_notification_cancels_the_download() {
+    let data = empty_folder("notify-cancel");
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    let partial = leave_partial(&data, "AAAAAAAAAAA");
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+
+    running.press("Cancel");
+    assert!(download.cancel.is_cancelled());
+    assert!(!partial.exists());
+    assert!(!running.shows("Me at the zoo"));
+    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(id)) if id == download.id));
+
+    // the engine stopping is no failure to tell about
+    running.send(Message::Finished(download.id, Err("Cancelled".into())));
+    assert!(running.notifications.try_recv().is_err());
+}
+
+#[test]
+fn cancel_pressed_too_late_changes_nothing() {
+    let data = empty_folder("notify-late-cancel");
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Finished(download.id, Ok(data.join("video.mp4"))));
+
+    running.send(Message::Cancel(download.id));
+    assert!(running.shows("Open file"));
+}
+
+#[test]
+fn pause_in_the_notification_lets_the_download_finish() {
+    let data = empty_folder("notify-pause");
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+
+    running.press("Pause 1 hour");
+    assert!(running.tray_is_paused());
+    assert!(running.ignores("BBBBBBBBBBB"));
+    assert!(!download.cancel.is_cancelled());
+    running.send(Message::Finished(download.id, Ok(data.join("video.mp4"))));
+    assert!(running.shows("Open file"));
+}
+
+#[test]
+fn a_finished_download_opens_its_folder_from_the_notification() {
+    let data = empty_folder("notify-finished");
+    let folder = data.join("videos");
+    fs::create_dir_all(&folder).unwrap();
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+    running.notified();
+
+    running.send(Message::Finished(download.id, Ok(folder.join("video.mp4"))));
+    let Ok(Notification::Show { title, text, mut buttons, .. }) = running.notifications.try_recv() else {
+        panic!("finishing was not announced");
+    };
+    assert_eq!((title.as_str(), text.as_str()), ("Me at the zoo", "Download finished"));
+    assert_eq!(buttons.len(), 1);
+    let (label, message) = buttons.remove(0);
+    assert_eq!(label, "Open folder");
+    running.send(message);
+    assert!(appears(&data.join("videos.opened")));
+}
+
+#[test]
+fn a_failed_download_tells_the_reason_and_a_retry_is_announced_again() {
+    let mut running = start(&empty_folder("notify-failed"));
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+    running.notified();
+    running.send(Message::Finished(download.id, Err("No internet connection".into())));
+    let reason = "Download failed: No internet connection";
+    assert_eq!(running.notified(), ("Me at the zoo".into(), reason.into(), vec![]));
+
+    running.click("Retry");
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+    assert_eq!(running.notified().1, "Download started");
+}
+
+#[test]
+fn a_download_that_fails_before_its_title_is_known_is_named_by_its_link() {
+    let mut running = start(&empty_folder("notify-private"));
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Finished(download.id, Err("This video is private".into())));
+    assert_eq!(running.notified().0, "youtu.be/AAAAAAAAAAA");
 }

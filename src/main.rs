@@ -9,7 +9,7 @@ use rustix::process::{Signal, kill_current_process_group, setpgid};
 use yt_downloader::app::{App, Message, QueuedDownload};
 use yt_downloader::clipboard::{Clipboard, CopiedText};
 use yt_downloader::instance::Instance;
-use yt_downloader::{engine, link, tray};
+use yt_downloader::{engine, link, notifications, tray};
 
 fn main() {
     // our own process group, so that quitting also stops whatever we started
@@ -36,6 +36,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (queue, queued) = mpsc::channel::<QueuedDownload>();
 
     let (tray, paused) = mpsc::channel();
+    let (notifier, notified) = mpsc::channel();
 
     thread::spawn({
         let messages = messages.clone();
@@ -44,6 +45,14 @@ fn run() -> Result<(), Box<dyn Error>> {
     thread::spawn({
         let messages = messages.clone();
         move || tray::run(move |message| send(&messages, message), &paused, quit)
+    });
+    thread::spawn({
+        let messages = messages.clone();
+        move || {
+            if let Err(e) = notifications::run(move |message| send(&messages, message), &notified) {
+                eprintln!("cannot show notifications: {e}");
+            }
+        }
     });
     thread::spawn({
         let messages = messages.clone();
@@ -66,7 +75,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // iced asks for a function it could call again, but calls it once
     let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
-    let start = Cell::new(Some((App::load(data, &folder, queue, tray), tasks)));
+    let start = Cell::new(Some((App::load(data, &folder, queue, tray, notifier), tasks)));
     iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
         .title("YT Downloader")
         .theme(App::theme)
