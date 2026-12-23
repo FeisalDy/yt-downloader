@@ -139,10 +139,14 @@ impl App {
             Message::Finished(id, Err(reason)) => self.fail(id, reason),
             Message::Cancel(id) => {
                 self.downloads.cancel(id);
-                self.close_notification_if_gone(id);
+                // it may have ended just before, and then its notification still counts
+                if self.downloads.get(id).is_none() {
+                    self.close_notification(id);
+                }
             }
             Message::Retry(id) => {
                 self.downloads.retry(id);
+                self.close_notification(id);
                 self.enqueue(id);
             }
             Message::OpenFile(id) => {
@@ -157,7 +161,7 @@ impl App {
             }
             Message::Remove(id) => {
                 self.downloads.remove(id);
-                self.close_notification_if_gone(id);
+                self.close_notification(id);
             }
         }
         Task::none()
@@ -169,17 +173,15 @@ impl App {
         self.notify(id, &text, Vec::new());
     }
 
-    /// The buttons of a notification do nothing once its Download is off the list.
-    fn close_notification_if_gone(&self, id: Id) {
-        if self.downloads.get(id).is_none() {
-            let _ = self.notifier.send(Notification::Close(id));
-        }
+    fn close_notification(&self, id: Id) {
+        // fails only if notifications cannot be shown at all
+        let _ = self.notifier.send(Notification::Close(id));
     }
 
     fn notify(&self, id: Id, text: &str, buttons: Vec<(&'static str, Message)>) {
         if let Some(download) = self.downloads.get(id) {
             let title = download.name();
-            // fails only without a notification service
+            // fails only if notifications cannot be shown at all
             let _ = self.notifier.send(Notification::Show { id, title, text: text.into(), buttons });
         }
     }

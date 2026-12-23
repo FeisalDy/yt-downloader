@@ -34,6 +34,10 @@ impl Download {
             None => format!("youtu.be/{}", self.video_id),
         }
     }
+
+    fn is_unfinished(&self) -> bool {
+        matches!(self.state, State::Queued | State::Active { .. })
+    }
 }
 
 /// A Download as it is stored on disk. Without a file or reason it is unfinished.
@@ -127,7 +131,7 @@ impl Downloads {
     pub fn cancel(&mut self, id: Id) {
         // a notification can still offer to cancel when the Download has just ended
         if let Some(download) = self.get(id)
-            && matches!(download.state, State::Queued | State::Active { .. })
+            && download.is_unfinished()
         {
             download.cancel.cancel();
             self.remove(id);
@@ -144,11 +148,10 @@ impl Downloads {
 
     /// Unfinished Downloads in the order they run, then finished ones with the newest first.
     pub fn in_display_order(&self) -> impl Iterator<Item = &Download> {
-        let unfinished = |d: &&Download| matches!(d.state, State::Queued | State::Active { .. });
         self.list
             .iter()
-            .filter(unfinished)
-            .chain(self.list.iter().rev().filter(move |d| !unfinished(d)))
+            .filter(|d| d.is_unfinished())
+            .chain(self.list.iter().rev().filter(|d| !d.is_unfinished()))
     }
 
     /// Follows what the engine reports about an active Download.

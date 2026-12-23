@@ -545,6 +545,7 @@ fn a_failed_download_tells_the_reason_and_a_retry_is_announced_again() {
     assert_eq!(running.notified(), ("Me at the zoo".into(), reason.into(), vec![]));
 
     running.click("Retry");
+    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(id)) if id == download.id));
     running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
     assert_eq!(running.notified().1, "Download started");
 }
