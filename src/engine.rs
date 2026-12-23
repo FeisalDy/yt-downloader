@@ -2,7 +2,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::{mem, thread};
@@ -12,6 +12,9 @@ use rustix::process::{Pid, Signal, kill_process_group};
 // bounding both sides also keeps out 1440p ultrawide videos, which are under 1080 pixels high
 const FORMAT: &str = "bv*[width<=?1920][height<=?1920]+ba/b[width<=?1920][height<=?1920]";
 const PREFERENCE: &str = "lang,res:1080,vcodec:h264,acodec:aac";
+const ADULT_AGE: u32 = 18;
+const RETRY_DELAYS: [Duration; 3] =
+    [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
 
 /// What becomes known about a Download while it is active.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,9 +26,6 @@ pub enum Event {
     /// Percentage of the whole Download, video and audio together.
     Progress(u8),
 }
-
-const RETRY_DELAYS: [Duration; 3] =
-    [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
 
 /// Process groups of every running yt-dlp.
 static RUNNING: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
@@ -65,6 +65,30 @@ impl Cancel {
         self.0.0.lock().unwrap().cancelled
     }
 
+    /// Starts yt-dlp in its own process group, so that whatever it starts can be stopped with it.
+    fn spawn(&self, command: &mut Command) -> Result<(Child, Pid), Failure> {
+        let mut running = RUNNING.lock().unwrap();
+        let mut state = self.0.0.lock().unwrap();
+        if state.cancelled {
+            return Err(Failure::CANCELLED);
+        }
+        let child = command.process_group(0).spawn().map_err(|e| {
+            eprintln!("cannot run yt-dlp: {e}");
+            Failure::permanent("yt-dlp cannot be started")
+        })?;
+        let group = Pid::from_child(&child);
+        running.push(group);
+        state.running = Some(group);
+        Ok((child, group))
+    }
+
+    /// Has to be called before waiting for the process, because afterwards the system may give the
+    /// same id to another one.
+    fn forget(&self, group: Pid) {
+        RUNNING.lock().unwrap().retain(|running| *running != group);
+        self.0.0.lock().unwrap().running = None;
+    }
+
     /// Waits, but not longer than until cancelled.
     fn sleep(&self, duration: Duration) {
         let (state, changed) = &*self.0;
@@ -82,6 +106,7 @@ struct Failure {
 impl Failure {
     const CANCELLED: Self = Self::permanent("Cancelled");
     const LIVE: Self = Self::permanent("Live and upcoming videos cannot be downloaded");
+    const OFFLINE: Self = Self::temporary("No internet connection");
     const AGE_RESTRICTED: Self = Self::permanent("This video is age-restricted");
 
     const fn permanent(reason: &'static str) -> Self {
@@ -123,7 +148,7 @@ impl Failure {
         } else if has(&["failed to resolve", "network is unreachable", "no route to host",
             "connection refused", "connection reset", "timed out"])
         {
-            Self::temporary("No internet connection")
+            Self::OFFLINE
         } else {
             Self::temporary("Something went wrong")
         }
@@ -143,16 +168,14 @@ struct Fetched {
 }
 
 /// Saves one video as an MP4 in `folder` and returns the finished file, or a plain reason why not.
-/// Continues from the partial file if the app quit during an earlier run.
+/// Continues from the partial file if the app quit or was offline during an earlier run.
 pub fn download(
     video_id: &str,
     folder: &Path,
     cancel: &Cancel,
     mut on_event: impl FnMut(Event),
 ) -> Result<PathBuf, String> {
-    // inside the folder, so that the finished file can be renamed into place
-    let partials = folder.join(".partial");
-    let partial = partials.join(video_id);
+    let partial = partials(folder).join(video_id);
 
     let result = with_retries(&RETRY_DELAYS, cancel, || {
         on_event(Event::Started);
@@ -161,9 +184,40 @@ pub fn download(
         Ok(publish(&fetched, folder)?)
     });
 
-    let _ = fs::remove_dir_all(&partial);
-    let _ = fs::remove_dir(&partials);
+    if !keeps_partial(&result) {
+        remove_partial(folder, video_id);
+    }
     result.map_err(|failure| failure.reason.to_owned())
+}
+
+/// Other failures could come from the partial file itself, so those start over.
+fn keeps_partial<T>(result: &Result<T, Failure>) -> bool {
+    matches!(result, Err(failure) if *failure == Failure::OFFLINE)
+}
+
+/// Inside the folder, so that a finished file can be renamed into place.
+fn partials(folder: &Path) -> PathBuf {
+    folder.join(".partial")
+}
+
+pub fn remove_partial(folder: &Path, video_id: &str) {
+    let partials = partials(folder);
+    let _ = fs::remove_dir_all(partials.join(video_id));
+    // fails while other Downloads have partial files
+    let _ = fs::remove_dir(partials);
+}
+
+pub fn remove_partials_except(folder: &Path, keep: impl Fn(&str) -> bool) {
+    let Ok(entries) = fs::read_dir(partials(folder)) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if let Some(video_id) = entry.file_name().to_str()
+            && !keep(video_id)
+        {
+            remove_partial(folder, video_id);
+        }
+    }
 }
 
 fn with_retries<T>(
@@ -195,12 +249,10 @@ fn fetch(
     let mut command = Command::new("yt-dlp");
     command
         .current_dir(partial)
-        // its own group, so that cancelling also stops whatever yt-dlp started
-        .process_group(0)
         .args(["--ignore-config", "--no-playlist"])
         // a livestream would hold up every later Download until it ends
         // YouTube hands out some age-restricted videos without signing in, but only in low quality
-        .args(["--match-filters", "!is_live & age_limit <? 18"])
+        .args(["--match-filters", &format!("!is_live & age_limit <? {ADULT_AGE}")])
         // a filtered video is not an error to yt-dlp, so this tells why there is no file
         .args(["--print", "pre_process:access %(live_status)s %(age_limit|0)s"])
         .args(["--format", FORMAT, "--format-sort", PREFERENCE])
@@ -219,21 +271,7 @@ fn fetch(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let (mut child, group) = {
-        let mut running = RUNNING.lock().unwrap();
-        let mut state = cancel.0.0.lock().unwrap();
-        if state.cancelled {
-            return Err(Failure::CANCELLED);
-        }
-        let child = command.spawn().map_err(|e| {
-            eprintln!("cannot run yt-dlp: {e}");
-            Failure::permanent("yt-dlp cannot be started")
-        })?;
-        let group = Pid::from_child(&child);
-        running.push(group);
-        state.running = Some(group);
-        (child, group)
-    };
+    let (mut child, group) = cancel.spawn(&mut command)?;
 
     // read on the side, or yt-dlp would block once the pipe is full
     let stderr = child.stderr.take();
@@ -251,9 +289,7 @@ fn fetch(
         }
     }
 
-    // before waiting, because afterwards the system may give the same id to another process
-    RUNNING.lock().unwrap().retain(|running| *running != group);
-    cancel.0.0.lock().unwrap().running = None;
+    cancel.forget(group);
     let status = child.wait()?;
     let errors = errors.join().unwrap_or_default();
     if cancel.is_cancelled() {
@@ -346,7 +382,7 @@ fn refusal(printed: &str) -> Option<Failure> {
     let (live_status, age_limit) = printed.split_once(' ')?;
     if live_status == "is_live" {
         Some(Failure::LIVE)
-    } else if age_limit.parse().is_ok_and(|age: u32| age >= 18) {
+    } else if age_limit.parse().is_ok_and(|age: u32| age >= ADULT_AGE) {
         Some(Failure::AGE_RESTRICTED)
     } else {
         None
@@ -410,7 +446,7 @@ mod tests {
     use super::*;
 
     const AT_ONCE: [Duration; 3] = [Duration::ZERO; 3];
-    const OFFLINE: Failure = Failure::temporary("No internet connection");
+    const OFFLINE: Failure = Failure::OFFLINE;
 
     #[test]
     fn a_temporary_failure_is_retried() {
@@ -460,6 +496,14 @@ mod tests {
         });
         assert_eq!(result, Err(Failure::CANCELLED));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn only_being_offline_keeps_the_partial_file() {
+        assert!(keeps_partial::<()>(&Err(OFFLINE)));
+        assert!(!keeps_partial::<()>(&Err(Failure::temporary("Something went wrong"))));
+        assert!(!keeps_partial::<()>(&Err(Failure::CANCELLED)));
+        assert!(!keeps_partial(&Ok(())));
     }
 
     // the outputs are shortened copies of what yt-dlp 2026.12.12 printed

@@ -5,7 +5,7 @@ use std::fs;
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{Cancel, Event};
+use crate::engine::{self, Cancel, Event};
 
 pub type Id = u64;
 
@@ -38,18 +38,20 @@ struct Record {
 /// Every Download in the list, kept on disk until removed or cancelled.
 pub struct Downloads {
     data: PathBuf,
+    folder: PathBuf,
     // oldest first
     list: Vec<Download>,
     next_id: Id,
 }
 
 impl Downloads {
-    pub fn load(data: PathBuf) -> Self {
+    /// Reads the list from `data`. `folder` is where videos are saved.
+    pub fn load(data: PathBuf, folder: PathBuf) -> Self {
         let records = read_history(&data.join("history.json")).unwrap_or_else(|e| {
             eprintln!("cannot read the history: {e}");
             Vec::new()
         });
-        let mut downloads = Self { data, list: Vec::new(), next_id: 0 };
+        let mut downloads = Self { data, folder, list: Vec::new(), next_id: 0 };
         for record in records {
             let id = downloads.push(record.video_id);
             let thumbnail = downloads.stored_thumbnail(id);
@@ -63,6 +65,12 @@ impl Downloads {
                 };
             }
         }
+        // left behind if the app quit while cancelling
+        engine::remove_partials_except(&downloads.folder, |video_id| {
+            downloads.list.iter().any(|d| {
+                d.video_id == video_id && !matches!(d.state, State::Completed { .. })
+            })
+        });
         downloads
     }
 
@@ -97,7 +105,7 @@ impl Downloads {
         }
     }
 
-    /// Stops an unfinished Download and takes it off the list. The engine removes its partial file.
+    /// Stops an unfinished Download and takes it off the list.
     pub fn cancel(&mut self, id: Id) {
         if let Some(download) = self.get(id) {
             download.cancel.cancel();
@@ -168,7 +176,7 @@ impl Downloads {
         }
     }
 
-    /// Takes a Download off the list. The downloaded file stays.
+    /// Takes a Download off the list, with its partial file. A finished file stays.
     pub fn remove(&mut self, id: Id) {
         let Some(index) = self.list.iter().position(|d| d.id == id) else {
             return;
@@ -176,6 +184,7 @@ impl Downloads {
         let removed = self.list.remove(index);
         if self.list.iter().all(|d| d.video_id != removed.video_id) {
             let _ = fs::remove_file(self.thumbnail_path(&removed.video_id));
+            engine::remove_partial(&self.folder, &removed.video_id);
         }
         self.save();
     }

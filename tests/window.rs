@@ -18,7 +18,7 @@ struct Running {
 
 fn start(data: &Path) -> Running {
     let (queue, queued) = mpsc::channel();
-    Running { app: App::load(data.to_owned(), queue), queued }
+    Running { app: App::load(data.to_owned(), &data.join("videos"), queue), queued }
 }
 
 impl Running {
@@ -208,6 +208,41 @@ fn unfinished_downloads_continue_in_order_after_a_restart() {
     assert!(running.shows("Me at the zoo"));
     let queued: Vec<_> = running.queued.try_iter().map(|download| download.video_id).collect();
     assert_eq!(queued, ["AAAAAAAAAAA", "BBBBBBBBBBB"]);
+}
+
+fn leave_partial(data: &Path, video_id: &str) -> PathBuf {
+    let partial = data.join("videos/.partial").join(video_id);
+    fs::create_dir_all(&partial).unwrap();
+    fs::write(partial.join("video.mp4.part"), "half").unwrap();
+    partial
+}
+
+#[test]
+fn removing_a_failed_download_removes_its_partial_file() {
+    let data = empty_folder("remove-partial");
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    let partial = leave_partial(&data, "AAAAAAAAAAA");
+    running.send(Message::Finished(download.id, Err("No internet connection".into())));
+    assert!(partial.exists());
+
+    running.click("Remove from list");
+    assert!(!partial.exists());
+}
+
+#[test]
+fn starting_removes_only_partial_files_that_nothing_will_continue() {
+    let data = empty_folder("sweep");
+    let mut running = start(&data);
+    let failed = running.copy("AAAAAAAAAAA");
+    running.send(Message::Finished(failed.id, Err("No internet connection".into())));
+    running.copy("BBBBBBBBBBB");
+    let kept = [leave_partial(&data, "AAAAAAAAAAA"), leave_partial(&data, "BBBBBBBBBBB")];
+    let orphan = leave_partial(&data, "CCCCCCCCCCC");
+
+    start(&data);
+    assert!(kept.iter().all(|partial| partial.exists()));
+    assert!(!orphan.exists());
 }
 
 #[test]

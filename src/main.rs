@@ -46,6 +46,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     thread::spawn(|| tray::run(show_window, quit));
     thread::spawn({
         let messages = messages.clone();
+        let folder = folder.clone();
         move || {
             for QueuedDownload { id, video_id, cancel } in queued {
                 let result = engine::download(&video_id, &folder, &cancel, |event| {
@@ -64,7 +65,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // iced asks for a function it could call again, but calls it once
     let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
-    let start = Cell::new(Some((App::load(data, queue), tasks)));
+    let start = Cell::new(Some((App::load(data, &folder, queue), tasks)));
     iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
         .title("YT Downloader")
         .theme(App::theme)

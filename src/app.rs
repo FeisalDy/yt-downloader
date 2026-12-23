@@ -45,8 +45,8 @@ pub struct App {
 impl App {
     /// Starts with the history found in the `data` folder. Downloads are sent to `queue`, unfinished
     /// ones from the last run first.
-    pub fn load(data: PathBuf, queue: Sender<QueuedDownload>) -> Self {
-        let downloads = Downloads::load(data);
+    pub fn load(data: PathBuf, folder: &Path, queue: Sender<QueuedDownload>) -> Self {
+        let downloads = Downloads::load(data, folder.to_owned());
         let mut app = Self { downloads, queue, window: None, system_theme: theme::Mode::None };
         let unfinished: Vec<_> = app
             .downloads
