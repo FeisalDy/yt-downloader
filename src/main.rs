@@ -12,7 +12,7 @@ use yt_downloader::instance::Instance;
 use yt_downloader::{engine, link, tray};
 
 fn main() {
-    // our own process group, so that quitting also stops yt-dlp and whatever it started
+    // our own process group, so that quitting also stops whatever we started
     // fails only if we already lead a session, and then the group is ours anyway
     let _ = setpgid(None, None);
 
@@ -46,12 +46,13 @@ fn run() -> Result<(), Box<dyn Error>> {
     thread::spawn(|| tray::run(show_window, quit));
     thread::spawn({
         let messages = messages.clone();
+        let folder = folder.clone();
         move || {
-            for QueuedDownload { id, video_id } in queued {
-                let result = engine::download(&video_id, &folder, |event| {
+            for QueuedDownload { id, video_id, cancel } in queued {
+                let result = engine::download(&video_id, &folder, &cancel, |event| {
                     send(&messages, Message::Engine(id, event));
                 });
-                send(&messages, Message::Finished(id, result.map_err(|e| e.to_string())));
+                send(&messages, Message::Finished(id, result));
             }
         }
     });
@@ -64,7 +65,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // iced asks for a function it could call again, but calls it once
     let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
-    let start = Cell::new(Some((App::load(data, queue), tasks)));
+    let start = Cell::new(Some((App::load(data, &folder, queue), tasks)));
     iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
         .title("YT Downloader")
         .theme(App::theme)
@@ -88,6 +89,7 @@ fn send(messages: &UnboundedSender<Message>, message: Message) {
 }
 
 fn quit() {
+    engine::stop_for_quit();
     let _ = kill_current_process_group(Signal::TERM);
     process::exit(0);
 }

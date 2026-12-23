@@ -11,13 +11,14 @@ use iced::theme::{self, Theme};
 use iced::{Center, Element, Fill, Size, Task, window};
 
 use crate::downloads::{Download, Downloads, Id, State};
-use crate::engine::Event;
+use crate::engine::{Cancel, Event};
 
 /// A Download handed to the engine.
 #[derive(Debug)]
 pub struct QueuedDownload {
     pub id: Id,
     pub video_id: String,
+    pub cancel: Cancel,
 }
 
 #[derive(Debug, Clone)]
@@ -27,6 +28,8 @@ pub enum Message {
     VideoLink(String),
     Engine(Id, Event),
     Finished(Id, Result<PathBuf, String>),
+    Cancel(Id),
+    Retry(Id),
     OpenFile(Id),
     OpenFolder(Id),
     Remove(Id),
@@ -40,9 +43,35 @@ pub struct App {
 }
 
 impl App {
-    /// Starts with the history found in the `data` folder. New Downloads are sent to `queue`.
-    pub fn load(data: PathBuf, queue: Sender<QueuedDownload>) -> Self {
-        Self { downloads: Downloads::load(data), queue, window: None, system_theme: theme::Mode::None }
+    /// Starts with the history found in the `data` folder. Downloads are sent to `queue`, unfinished
+    /// ones from the last run first.
+    pub fn load(data: PathBuf, folder: &Path, queue: Sender<QueuedDownload>) -> Self {
+        let downloads = Downloads::load(data, folder.to_owned());
+        let mut app = Self { downloads, queue, window: None, system_theme: theme::Mode::None };
+        let unfinished: Vec<_> = app
+            .downloads
+            .in_display_order()
+            .filter(|d| matches!(d.state, State::Queued))
+            .map(|d| d.id)
+            .collect();
+        for id in unfinished {
+            app.enqueue(id);
+        }
+        app
+    }
+
+    fn enqueue(&mut self, id: Id) {
+        let Some(download) = self.downloads.get(id) else {
+            return;
+        };
+        let queued = QueuedDownload {
+            id,
+            video_id: download.video_id.clone(),
+            cancel: download.cancel.clone(),
+        };
+        if self.queue.send(queued).is_err() {
+            self.downloads.fail(id, "The engine has stopped".into());
+        }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -52,14 +81,17 @@ impl App {
             Message::SystemTheme(theme::Mode::None) => {}
             Message::SystemTheme(mode) => self.system_theme = mode,
             Message::VideoLink(video_id) => {
-                let id = self.downloads.add(video_id.clone());
-                if self.queue.send(QueuedDownload { id, video_id }).is_err() {
-                    self.downloads.fail(id, "the engine has stopped");
-                }
+                let id = self.downloads.add(video_id);
+                self.enqueue(id);
             }
             Message::Engine(id, event) => self.downloads.update(id, event),
             Message::Finished(id, Ok(file)) => self.downloads.complete(id, file),
-            Message::Finished(id, Err(e)) => self.downloads.fail(id, &e),
+            Message::Finished(id, Err(reason)) => self.downloads.fail(id, reason),
+            Message::Cancel(id) => self.downloads.cancel(id),
+            Message::Retry(id) => {
+                self.downloads.retry(id);
+                self.enqueue(id);
+            }
             Message::OpenFile(id) => {
                 if let Some(file) = self.file(id) {
                     open(file);
@@ -131,11 +163,13 @@ fn view_download(download: &Download) -> Element<'_, Message> {
     };
     let action = |label, message| button(text(label).size(14)).style(button::secondary).on_press(message);
     let remove = action("Remove from list", Message::Remove(id));
+    let cancel = action("Cancel", Message::Cancel(id));
     let details: Element<_> = match &download.state {
-        State::Queued => text("Queued").size(14).into(),
+        State::Queued => row![text("Queued").size(14), cancel].spacing(12).align_y(Center).into(),
         State::Active { percent } => row![
             progress_bar(0.0..=100.0, f32::from(*percent)).girth(8),
             text!("{percent}%").size(14),
+            cancel,
         ]
         .spacing(12)
         .align_y(Center)
@@ -147,10 +181,14 @@ fn view_download(download: &Download) -> Element<'_, Message> {
         ]
         .spacing(8)
         .into(),
-        State::Failed => row![text("Failed").size(14).style(text::danger), remove]
-            .spacing(12)
-            .align_y(Center)
-            .into(),
+        State::Failed { reason } => row![
+            text(reason).size(14).style(text::danger),
+            action("Retry", Message::Retry(id)),
+            remove,
+        ]
+        .spacing(12)
+        .align_y(Center)
+        .into(),
     };
     let title = container(text(title).wrapping(text::Wrapping::None)).width(Fill).clip(true);
     row![thumbnail, column![title, details].spacing(8).width(Fill)]

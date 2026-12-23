@@ -126,9 +126,9 @@ def saved():
     return sorted(p.name for p in FOLDER.glob("*")) if FOLDER.exists() else []
 
 
-def expect_saved(name, *ids):
+def expect_saved(name, *ids, timeout=5.0):
     expected = sorted(f"{i} [1080p].mp4" for i in ids)
-    pump(lambda: saved() == expected)
+    pump(lambda: saved() == expected, timeout)
     check(name, saved() == expected, f"got {saved()}")
 
 
@@ -227,9 +227,17 @@ check("test window kept focus throughout", window.isActiveWindow())
 check("engine is not running while idle", not engine_processes(), engine_processes())
 copy("https://youtu.be/SLOWSLOWSLO")
 check("engine runs during a Download", pump(lambda: len(engine_processes()) == 2), engine_processes())
+copy("https://youtu.be/FLAKYFLAKYF")
+pump(lambda: False, 1)
+check("a second Download waits for the first", len(engine_processes()) == 2, engine_processes())
 click("Quit")
 check("Quit ends the app during a Download", pump(lambda: downloader.poll() is not None))
 check("Quit stops the engine and its children", pump(lambda: not engine_processes()), engine_processes())
+check("Quit keeps the partial file", (FOLDER / ".partial/SLOWSLOWSLO/SLOWSLOWSLO.part").exists(), saved())
+start()
+expect_saved("unfinished Downloads continue after a restart, and one that fails at first is retried",
+             "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN", "AFTERCLOSED", "DDDDDDDDDDD",
+             "WITHKLIPPER", "SLOWSLOWSLO", "FLAKYFLAKYF", timeout=15)
 
 for process in (downloader, shell, kded):
     process.terminate()

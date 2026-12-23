@@ -18,7 +18,7 @@ struct Running {
 
 fn start(data: &Path) -> Running {
     let (queue, queued) = mpsc::channel();
-    Running { app: App::load(data.to_owned(), queue), queued }
+    Running { app: App::load(data.to_owned(), &data.join("videos"), queue), queued }
 }
 
 impl Running {
@@ -129,15 +129,132 @@ fn a_completed_download_opens_its_file_and_folder() {
 }
 
 #[test]
-fn a_failed_download_can_only_be_removed() {
+fn a_failed_download_shows_its_reason_until_removed() {
     let mut running = start(&empty_folder("failed"));
     let download = running.copy("AAAAAAAAAAA");
-    running.send(Message::Finished(download.id, Err("no internet".into())));
+    running.send(Message::Finished(download.id, Err("No internet connection".into())));
 
-    assert!(running.shows("Failed"));
+    assert!(running.shows("No internet connection"));
     assert!(!running.shows("Open file"));
     running.click("Remove from list");
-    assert!(!running.shows("Failed"));
+    assert!(!running.shows("No internet connection"));
+}
+
+#[test]
+fn a_failed_download_keeps_its_reason_after_a_restart_and_can_be_retried() {
+    let data = empty_folder("retry");
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Finished(download.id, Err("No internet connection".into())));
+
+    let mut running = start(&data);
+    assert!(running.queued.try_recv().is_err());
+    assert!(running.shows("No internet connection"));
+
+    running.click("Retry");
+    assert!(running.shows("Queued"));
+    assert!(!running.shows("No internet connection"));
+    assert_eq!(running.queued.try_recv().unwrap().video_id, "AAAAAAAAAAA");
+}
+
+#[test]
+fn a_retried_download_goes_to_the_end_of_the_queue() {
+    let mut running = start(&empty_folder("retry-order"));
+    let first = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(first.id, Event::Title("First".into())));
+    running.send(Message::Finished(first.id, Err("No internet connection".into())));
+    let second = running.copy("BBBBBBBBBBB");
+    running.send(Message::Engine(second.id, Event::Title("Second".into())));
+
+    running.click("Retry");
+    assert!(running.top_of("Second") < running.top_of("First"));
+}
+
+#[test]
+fn cancelling_a_queued_or_active_download_takes_it_off_the_list() {
+    let data = empty_folder("cancel");
+    let mut running = start(&data);
+    let active = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(active.id, Event::Progress(42)));
+    let queued = running.copy("BBBBBBBBBBB");
+
+    // the active one is on top
+    running.click("Cancel");
+    assert!(active.cancel.is_cancelled());
+    assert!(!queued.cancel.is_cancelled());
+    assert!(!running.shows("42%"));
+    // what the engine still reports about it changes nothing
+    running.send(Message::Engine(active.id, Event::Progress(43)));
+    running.send(Message::Finished(active.id, Err("Cancelled".into())));
+    assert!(!running.shows("43%"));
+    assert!(!running.shows("Cancelled"));
+
+    running.click("Cancel");
+    assert!(queued.cancel.is_cancelled());
+    assert!(start(&data).queued.try_recv().is_err());
+}
+
+#[test]
+fn unfinished_downloads_continue_in_order_after_a_restart() {
+    let data = empty_folder("resume");
+    let mut running = start(&data);
+    let active = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(active.id, Event::Started));
+    running.send(Message::Engine(active.id, Event::Title("Me at the zoo".into())));
+    running.copy("BBBBBBBBBBB");
+    running.complete("CCCCCCCCCCC", "Done", &data.join("done.mp4"));
+
+    let running = start(&data);
+    assert!(running.shows("Me at the zoo"));
+    let queued: Vec<_> = running.queued.try_iter().map(|download| download.video_id).collect();
+    assert_eq!(queued, ["AAAAAAAAAAA", "BBBBBBBBBBB"]);
+}
+
+fn leave_partial(data: &Path, video_id: &str) -> PathBuf {
+    let partial = data.join("videos/.partial").join(video_id);
+    fs::create_dir_all(&partial).unwrap();
+    fs::write(partial.join("video.mp4.part"), "half").unwrap();
+    partial
+}
+
+#[test]
+fn removing_a_failed_download_removes_its_partial_file() {
+    let data = empty_folder("remove-partial");
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    let partial = leave_partial(&data, "AAAAAAAAAAA");
+    running.send(Message::Finished(download.id, Err("No internet connection".into())));
+    assert!(partial.exists());
+
+    running.click("Remove from list");
+    assert!(!partial.exists());
+}
+
+#[test]
+fn starting_removes_only_partial_files_that_nothing_will_continue() {
+    let data = empty_folder("sweep");
+    let mut running = start(&data);
+    let failed = running.copy("AAAAAAAAAAA");
+    running.send(Message::Finished(failed.id, Err("No internet connection".into())));
+    running.copy("BBBBBBBBBBB");
+    let kept = [leave_partial(&data, "AAAAAAAAAAA"), leave_partial(&data, "BBBBBBBBBBB")];
+    let orphan = leave_partial(&data, "CCCCCCCCCCC");
+
+    start(&data);
+    assert!(kept.iter().all(|partial| partial.exists()));
+    assert!(!orphan.exists());
+}
+
+#[test]
+fn a_history_from_before_the_queue_is_still_read() {
+    let data = empty_folder("old-history");
+    let old = r#"[{"video_id": "AAAAAAAAAAA", "title": "Old", "file": "/videos/old.mp4"}]"#;
+    fs::write(data.join("history.json"), old).unwrap();
+
+    let running = start(&data);
+    assert!(running.shows("Old"));
+    assert!(running.shows("Open file"));
+    assert!(running.queued.try_recv().is_err());
 }
 
 #[test]
