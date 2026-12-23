@@ -155,7 +155,8 @@ def engine_processes():
             command = cmdline.read_bytes().replace(b"\0", b" ").decode()
         except OSError:
             continue
-        if f"{STAND_IN}/yt-dlp" in command or command.startswith("sleep 1000"):
+        # not the one that keeps yt-dlp current
+        if ("/yt-dlp " in command and "watch?v=" in command) or command.startswith("sleep 1000"):
             found.append(command)
     return found
 
@@ -216,6 +217,8 @@ check("test window has focus", pump(window.isActiveWindow))
 start(start_tray_service_late)
 copy("https://youtu.be/FIRSTCOPY01")
 expect_saved("first link copied into an empty clipboard is saved", "FIRSTCOPY01")
+check("yt-dlp is updated in the data folder", pump(
+    (Path.home() / ".local/share/yt-downloader/yt-dlp/2026.12.24/yt-dlp").exists))
 click("Quit")
 check("Quit ends the app", pump(lambda: downloader.poll() is not None))
 

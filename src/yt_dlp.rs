@@ -1,0 +1,154 @@
+use std::fs::{self, File, Permissions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+use std::{env, io, thread};
+
+use serde::{Deserialize, Serialize};
+
+use crate::storage;
+
+const BETWEEN_CHECKS: Duration = Duration::from_secs(24 * 60 * 60);
+// a check that failed, for example offline, is repeated after this
+const BETWEEN_TRIES: Duration = Duration::from_secs(60 * 60);
+const PROGRAM: &str = "yt-dlp";
+
+/// The yt-dlp that Downloads run: the one that came with the app, until an update succeeds.
+///
+/// A running yt-dlp keeps reading its own file, so an update never replaces one. Each version has
+/// its own folder instead, named after it.
+pub struct YtDlp {
+    shipped: Arc<PathBuf>,
+    folder: PathBuf,
+    /// The newest is last. Earlier ones are there only while Downloads use them.
+    updated: Mutex<Vec<Arc<PathBuf>>>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Checked {
+    at: Option<SystemTime>,
+}
+
+impl YtDlp {
+    /// Finds the updated copy in the `data` folder. Has to be called before any Download starts,
+    /// because it removes older copies.
+    pub fn load(data: &Path, shipped: PathBuf) -> Self {
+        let folder = data.join(PROGRAM);
+        let mut versions: Vec<_> = fs::read_dir(&folder)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.file_name().to_str().is_some_and(is_version))
+            .map(|entry| Arc::new(entry.path().join(PROGRAM)))
+            .filter(|program| program.is_file())
+            .collect();
+        versions.sort();
+        remove_unused(&mut versions);
+        Self { shipped: Arc::new(shipped), folder, updated: Mutex::new(versions) }
+    }
+
+    /// What to run now. It stays on disk for as long as the result is held.
+    pub fn current(&self) -> Arc<PathBuf> {
+        self.updated.lock().unwrap().last().unwrap_or(&self.shipped).clone()
+    }
+
+    pub fn keep_updated(&self) -> ! {
+        loop {
+            self.update_if_due(SystemTime::now());
+            // short enough that time spent suspended, which does not count, hardly delays a check
+            thread::sleep(BETWEEN_TRIES);
+        }
+    }
+
+    /// Updates if the last check was a day ago. On any failure the current version stays.
+    pub fn update_if_due(&self, now: SystemTime) {
+        let file = self.folder.join("checked.json");
+        let checked: Checked = storage::read(&file);
+        // a time in the future means the clock was changed
+        let recent = |at| now.duration_since(at).is_ok_and(|passed| passed < BETWEEN_CHECKS);
+        if checked.at.is_some_and(recent) {
+            return;
+        }
+
+        let staging = self.folder.join("new");
+        match self.update(&staging) {
+            Ok(()) => storage::save(&file, &Checked { at: Some(now) }),
+            Err(e) => eprintln!("cannot update yt-dlp: {e}"),
+        }
+        let _ = fs::remove_dir_all(staging);
+    }
+
+    /// Updates a copy and starts using it if it works. A broken one is no error, because trying
+    /// again soon would only fetch the same one.
+    fn update(&self, staging: &Path) -> io::Result<()> {
+        // quitting can have cut off an earlier update
+        let _ = fs::remove_dir_all(staging);
+        fs::create_dir_all(staging)?;
+        let program = staging.join(PROGRAM);
+        fs::copy(&*self.current(), &program)?;
+        fs::set_permissions(&program, Permissions::from_mode(0o755))?;
+
+        // yt-dlp compares the checksum of what it fetched itself
+        run(&program, &["--ignore-config", "--update-to", "nightly"])?;
+        let version = match run(&program, &["--ignore-config", "--version"]) {
+            Ok(version) if is_version(&version) => version,
+            Ok(printed) => {
+                eprintln!("the updated yt-dlp is broken, its version is {printed:?}");
+                return Ok(());
+            }
+            Err(e) => {
+                eprintln!("the updated yt-dlp is broken: {e}");
+                return Ok(());
+            }
+        };
+
+        let folder = self.folder.join(&version);
+        let installed = Arc::new(folder.join(PROGRAM));
+        let mut updated = self.updated.lock().unwrap();
+        if updated.contains(&installed) {
+            return Ok(());
+        }
+        // or a power cut could leave an empty file under the final name
+        File::open(&program)?.sync_all()?;
+        fs::rename(staging, folder)?;
+        updated.push(installed);
+        remove_unused(&mut updated);
+        Ok(())
+    }
+}
+
+/// The yt-dlp that came with the app.
+pub fn shipped() -> PathBuf {
+    env::var_os("PATH")
+        .and_then(|path| env::split_paths(&path).map(|folder| folder.join(PROGRAM)).find(|file| file.is_file()))
+        .unwrap_or_else(|| PROGRAM.into())
+}
+
+/// Removes all but the newest version and those that Downloads still use.
+fn remove_unused(versions: &mut Vec<Arc<PathBuf>>) {
+    let newest = versions.last().cloned();
+    versions.retain(|program| {
+        let used = newest.as_ref() == Some(program) || Arc::strong_count(program) > 1;
+        if !used && let Some(folder) = program.parent() {
+            let _ = fs::remove_dir_all(folder);
+        }
+        used
+    });
+}
+
+/// Versions are dates, such as 2026.12.22.232701, so they sort as text.
+fn is_version(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_digit() || c == '.')
+}
+
+/// Runs in the app's own process group, so that quitting stops it.
+fn run(program: &Path, args: &[&str]) -> io::Result<String> {
+    let output = Command::new(program).args(args).stdin(Stdio::null()).output()?;
+    if !output.status.success() {
+        let errors = String::from_utf8_lossy(&output.stderr);
+        return Err(io::Error::other(format!("{}: {}", output.status, errors.trim())));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}

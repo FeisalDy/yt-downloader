@@ -33,7 +33,7 @@ kde_session() {
 cargo_in_docker build -q --release --bins --examples --tests
 pids=()
 [[ ${1:-kde} == kde ]] && { kde_session & pids+=($!); }
-[[ ${1:-cargo} == cargo ]] && { cargo_in_docker test -q --release --lib --test window --test engine -- --include-ignored & pids+=($!); }
+[[ ${1:-cargo} == cargo ]] && { cargo_in_docker test -q --release --lib --test window --test yt_dlp --test engine -- --include-ignored & pids+=($!); }
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 exit $failed
