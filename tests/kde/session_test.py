@@ -135,7 +135,7 @@ def start(before_tray_check=lambda: None):
     downloader = subprocess.Popen([f"{BIN}/yt-downloader"],
                                   env=os.environ | {"PATH": f"{STAND_IN}:{STAND_IN_DESKTOP}:{os.environ['PATH']}"})
     before_tray_check()
-    check("tray icon appears", pump(tray_item, 10))
+    check("tray icon appears", pump(tray_item, 20))
 
 
 def saved():
@@ -291,6 +291,7 @@ check("the tray menu offers to pause after resuming", offers(*WATCHING_MENU), me
 pump(lambda: False, 1)
 check("link copied while Paused is ignored after resuming", saved() == before, saved())
 
+shell_started = time.monotonic()
 shell = subprocess.Popen(["plasmashell"], env=os.environ | {"QT_QUICK_BACKEND": "software"},
                          stdout=subprocess.DEVNULL, stderr=open("/tmp/plasmashell.log", "w"))
 check("icon joins the Plasma tray that started after us",
@@ -301,7 +302,8 @@ expect_saved("short is saved with the full Plasma desktop running",
              "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN", "AFTERCLOSED", "DDDDDDDDDDD")
 
 check("Klipper is running", pump(
-    lambda: QDBusConnection.sessionBus().interface().isServiceRegistered("org.kde.klipper").value(), 20))
+    lambda: QDBusConnection.sessionBus().interface().isServiceRegistered("org.kde.klipper").value(), 40))
+print(f"INFO  Klipper after {time.monotonic() - shell_started:.0f} s", flush=True)
 link = "https://youtu.be/WITHKLIPPER"
 copy(link)
 expect_saved("link is saved with Klipper running", "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB",

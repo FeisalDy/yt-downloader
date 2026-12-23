@@ -3,7 +3,7 @@ use std::error::Error;
 use std::sync::{Arc, mpsc};
 use std::{process, thread};
 
-use iced::{Subscription, Task, system, window};
+use iced::{Event, Subscription, Task, event, system, window};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use rustix::process::{Signal, kill_current_process_group, setpgid};
 use yt_downloader::app::{App, Message, StartedDownload};
@@ -75,16 +75,19 @@ fn run() -> Result<(), Box<dyn Error>> {
             }
         }
     });
-    thread::spawn(move || {
-        if let Err(e) = watch(clipboard, &messages) {
-            eprintln!("{e}");
-        }
-        quit();
-    });
+    let sees_copies = clipboard.is_some();
+    if let Some(clipboard) = clipboard {
+        thread::spawn(move || {
+            if let Err(e) = watch(clipboard, &messages) {
+                eprintln!("{e}");
+            }
+            quit();
+        });
+    }
 
     // iced asks for a function it could call again, but calls it once
     let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
-    let start = Cell::new(Some((App::load(data, folder, engine, tray, notifier), tasks)));
+    let start = Cell::new(Some((App::load(data, folder, sees_copies, engine, tray, notifier), tasks)));
     iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
         .title("YT Downloader")
         .theme(App::theme)
@@ -92,6 +95,9 @@ fn run() -> Result<(), Box<dyn Error>> {
             Subscription::batch([
                 system::theme_changes().map(Message::SystemTheme),
                 window::close_events().map(Message::WindowClosed),
+                event::listen_with(|event, _, id| {
+                    matches!(event, Event::Window(window::Event::Focused)).then_some(Message::WindowFocused(id))
+                }),
             ])
         })
         .run()?;

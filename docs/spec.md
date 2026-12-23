@@ -8,7 +8,7 @@ A personal desktop app that sits in the tray and downloads any YouTube video who
 |---|---|
 | KDE Wayland | Primary, built and tested first |
 | Windows | Target, but untested until we know what Smart App Control blocks |
-| X11 | Expected to work |
+| X11 | Full Watching, tested in a sandbox |
 | GNOME Wayland | Limited: the clipboard is checked only when the window is opened |
 
 ## Behaviour
@@ -17,7 +17,7 @@ A personal desktop app that sits in the tray and downloads any YouTube video who
 
 - A Video Link is `youtube.com/watch`, `youtu.be` or `/shorts/`, copied on its own. With `&list=`, only that video is downloaded.
 - Playlist links, channel links and links inside longer text are ignored.
-- Only new copies count. Links copied before the app started or while Paused are ignored. Exception: on GNOME Wayland, opening the window checks the current clipboard.
+- Only new copies count. Links copied before the app started or while Paused are ignored. Exception: on GNOME Wayland, opening the window checks the current clipboard. A link that was already there at the previous check is not a new copy, and one found while Paused is ignored.
 - Pause from the tray menu: 15 minutes, 1 hour, or until resumed. "Until resumed" survives a restart.
 
 ### Downloads
@@ -66,7 +66,7 @@ The quality setting does not apply to audio, so a different one counts as the sa
 
 ### Window
 
-- Watching switch at the top, then two sections: Downloads and Settings.
+- Watching switch at the top, then two sections: Downloads and Settings. Where the clipboard is checked only when the window is opened, the window says so.
 - Downloads lists active items above history. Rows show thumbnail, title and progress, with cancel, open file, open folder, retry and remove from list as applicable.
 - Removing a row never deletes the file. History stays until removed.
 - Closing the window keeps the app running in the tray by default. Opening the app again shows the existing window.
@@ -92,6 +92,8 @@ Open, Pause (three options) or Resume, Quit.
 
 - **UI:** Iced, pinned version, software renderer, daemon mode. See `docs/adr/0001-iced-for-the-desktop-ui.md`.
 - **Clipboard on KDE Wayland:** the `ext-data-control-v1` protocol, which reports changes without window focus.
+- **Clipboard on X11:** the XFixes extension reports every copy. Clipboard managers put text back as their own, so text seen before is ignored when it comes from the clipboard manager, or from another app after the one that had it closed.
+- **Clipboard on GNOME Wayland:** read through the window once it has the focus. This applies to every Wayland desktop without a data control protocol, not to GNOME by name.
 - **Folder dialog on Linux:** the desktop's own, through its portal (`org.freedesktop.portal.FileChooser`), so the `.deb` has to depend on `xdg-desktop-portal`.
 - **Tray on Linux:** StatusNotifierItem through `ksni`, avoiding GTK. Registration retries, because at login KDE's tray service may not be ready yet.
 - **Engine:** yt-dlp, run only while downloading or updating it, with ffmpeg and Deno. All three ship with the app.
@@ -112,6 +114,7 @@ Each step must work before the next one starts.
 ## Unverified
 
 - Clipboard detection and the tray icon work in the KDE sandbox, but have not been tried on a real KDE machine or with links copied from a browser.
+- X11 and GNOME Wayland work in sandboxes, X11 without a window manager and GNOME without a screen. Neither has been tried on a real machine.
 - Notification buttons work in the KDE sandbox, where the test has Plasma report the press. Real mouse clicks and Windows are untried (step 4).
 - The folder dialog is tested only against a stand-in portal.
 - Windows Smart App Control has no per-app exception and may block the unsigned app, yt-dlp or ffmpeg (step 6).

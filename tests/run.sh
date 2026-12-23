@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
-# builds the app and runs every test in docker: unit tests, the engine against YouTube, and a headless KDE session
-# usage: tests/run.sh [cargo|kde]    runs only that part
+# builds the app and runs every test in docker: unit tests, the engine against YouTube, and
+# headless KDE, X11 and GNOME sessions
+# usage: tests/run.sh [cargo|kde|x11|gnome]    runs only that part
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ ${1:-cargo} =~ ^(cargo|kde)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
+[[ ${1:-cargo} =~ ^(cargo|kde|x11|gnome)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
 
 tag=$(sha256sum tests/Dockerfile | cut -c1-12)
-for target in engine kde; do
+for target in engine kde gnome; do
   docker image inspect "yt-downloader-$target:$tag" >/dev/null 2>&1 \
     || docker build -q --target "$target" -t "yt-downloader-$target:$tag" tests
 done
@@ -17,22 +18,49 @@ cargo_in_docker() {
     -e CARGO_HOME=/app/target/cargo-home "yt-downloader-engine:$tag" cargo "$@"
 }
 
-kde_session() {
+# runs a command in the image of a desktop, which has to print that the test passed
+session() {
   local out
-  out=$(timeout 90 docker run --rm --init --cap-add SYS_NICE -v "$PWD:/app:ro" "yt-downloader-kde:$tag" bash -c '
+  out=$(timeout 120 docker run --rm --init --cap-add SYS_NICE -v "$PWD:/app:ro" "yt-downloader-$1:$tag" bash -c "$2") || true
+  echo "$out"
+  grep -q "^RESULT PASSED" <<<"$out"
+}
+
+kde_session() {
+  session kde '
     mkdir -p ~/.local/share/applications
     printf "[Desktop Entry]\nType=Application\nName=ctrl_c\nExec=/app/target/release/examples/ctrl_c\nX-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n" \
       > ~/.local/share/applications/ctrl_c.desktop
     KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 XDG_MENU_PREFIX=plasma- KWIN_COMPOSE=Q QT_QPA_PLATFORM=wayland dbus-run-session -- sh -c "kbuildsycoca6 2>/dev/null; exec kwin_wayland --virtual --width 1280 --height 720 --no-lockscreen --exit-with-session \"python3 /app/tests/kde/session_test.py\"" 2>/tmp/kwin.log
     tail -n 15 /tmp/kwin.log | sed "s/^/kwin: /"
-  ') || true
-  echo "$out"
-  grep -q "^RESULT PASSED" <<<"$out"
+  '
+}
+
+x11_session() {
+  # kwin only gives Xwayland a place to show its screen
+  session kde '
+    export XDG_CURRENT_DESKTOP= XDG_SESSION_TYPE=x11
+    KWIN_COMPOSE=Q dbus-run-session -- kwin_wayland --virtual --no-lockscreen --exit-with-session /app/tests/x11/session.sh 2>/tmp/kwin.log
+    tail -n 15 /tmp/kwin.log | sed "s/^/kwin: /"
+  '
+}
+
+gnome_session() {
+  session gnome 'dbus-run-session -- /app/tests/gnome/session.sh'
+}
+
+# one after another, because they start too slowly for the tests when they share the processor
+desktops() {
+  local failed=0
+  for desktop in kde x11 gnome; do
+    [[ ${1:-$desktop} != "$desktop" ]] || "${desktop}_session" || failed=1
+  done
+  return $failed
 }
 
 cargo_in_docker build -q --release --bins --examples --tests
 pids=()
-[[ ${1:-kde} == kde ]] && { kde_session & pids+=($!); }
+[[ ${1:-} != cargo ]] && { desktops "$@" & pids+=($!); }
 [[ ${1:-cargo} == cargo ]] && { cargo_in_docker test -q --release --lib --test window --test yt_dlp --test engine -- --include-ignored & pids+=($!); }
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
