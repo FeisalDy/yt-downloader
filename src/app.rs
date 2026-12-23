@@ -17,7 +17,7 @@ use iced::{Center, Element, Fill, Size, Task, window};
 use crate::downloads::{Download, Downloads, Id, State};
 use crate::engine::{Cancel, Event, Format, Quality};
 use crate::folder_dialog;
-use crate::notifications::Notification;
+use crate::notifications::{About, Notification};
 use crate::settings::{DOWNLOADS_AT_ONCE, Settings};
 use crate::watching::Watching;
 
@@ -49,6 +49,8 @@ pub enum Message {
     ShowSection(Section),
     SystemTheme(theme::Mode),
     VideoLink { video_id: String, copied: Instant },
+    /// The user wants a Duplicate at the quality set now.
+    DownloadAgain { video_id: String, format: Format },
     PauseFor(Duration),
     PauseUntilResumed,
     /// The time set for a pause has come.
@@ -125,7 +127,19 @@ impl App {
             let Some(id) = next.map(|d| d.id) else {
                 return;
             };
-            self.downloads.move_to(id, self.settings.folder());
+            let quality = self.settings.quality();
+            // the quality can have changed, or another Download finished, while this one was waiting
+            if let Some(download) = self.downloads.get(id)
+                && let Some(repeated) =
+                    self.downloads.duplicate(&download.video_id, download.format, quality, Some(id))
+                && repeated.same_quality
+                && !repeated.unfinished
+            {
+                self.show(About::Link(download.video_id.clone()), repeated.name, "Already downloaded", Vec::new());
+                self.downloads.remove(id);
+                continue;
+            }
+            self.downloads.start(id, self.settings.folder(), quality);
             let Some(download) = self.downloads.get(id) else {
                 return;
             };
@@ -134,7 +148,7 @@ impl App {
                 video_id: download.video_id.clone(),
                 folder: download.folder.clone(),
                 format: download.format,
-                quality: self.settings.quality(),
+                quality,
                 cancel: download.cancel.clone(),
             };
             self.running.insert(id, (started.video_id.clone(), started.format));
@@ -163,9 +177,12 @@ impl App {
             Message::SystemTheme(mode) => self.system_theme = mode,
             Message::VideoLink { video_id, copied } => {
                 if self.watching.reacts_to(copied) {
-                    self.downloads.add(video_id, self.settings.format(), self.settings.folder().to_owned());
-                    self.start_queued();
+                    self.add_unless_duplicate(video_id, self.settings.format(), false);
                 }
+            }
+            Message::DownloadAgain { video_id, format } => {
+                self.close(About::Link(video_id.clone()));
+                self.add_unless_duplicate(video_id, format, true);
             }
             Message::PauseFor(duration) => {
                 let end = SystemTime::now() + duration;
@@ -248,6 +265,24 @@ impl App {
         Task::none()
     }
 
+    /// Skips a Duplicate, but offers it if the quality differs. `accepted` is whether the user took that offer.
+    fn add_unless_duplicate(&mut self, video_id: String, format: Format, accepted: bool) {
+        if let Some(repeated) = self.downloads.duplicate(&video_id, format, self.settings.quality(), None)
+            && (repeated.same_quality || !accepted)
+        {
+            let mut text = if repeated.unfinished { "Already in the list" } else { "Already downloaded" }.to_owned();
+            let mut buttons = Vec::new();
+            if !repeated.same_quality {
+                text += ". Download again at the quality set now?";
+                buttons.push(("Download again", Message::DownloadAgain { video_id: video_id.clone(), format }));
+            }
+            self.show(About::Link(video_id), repeated.name, &text, buttons);
+            return;
+        }
+        self.downloads.add(video_id, format, self.settings.folder().to_owned());
+        self.start_queued();
+    }
+
     fn complete(&mut self, id: Id, file: PathBuf) {
         self.downloads.complete(id, file);
         if self.settings.notify_finished() {
@@ -265,15 +300,22 @@ impl App {
     }
 
     fn close_notification(&self, id: Id) {
+        self.close(About::Download(id));
+    }
+
+    fn close(&self, about: About) {
         // fails only if notifications cannot be shown at all
-        let _ = self.notifier.send(Notification::Close(id));
+        let _ = self.notifier.send(Notification::Close(about));
+    }
+
+    fn show(&self, about: About, title: String, text: &str, buttons: Vec<(&'static str, Message)>) {
+        // fails only if notifications cannot be shown at all
+        let _ = self.notifier.send(Notification::Show { about, title, text: text.into(), buttons });
     }
 
     fn notify(&self, id: Id, text: &str, buttons: Vec<(&'static str, Message)>) {
         if let Some(download) = self.downloads.get(id) {
-            let title = download.name();
-            // fails only if notifications cannot be shown at all
-            let _ = self.notifier.send(Notification::Show { id, title, text: text.into(), buttons });
+            self.show(About::Download(id), download.name(), text, buttons);
         }
     }
 

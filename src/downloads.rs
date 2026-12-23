@@ -5,7 +5,7 @@ use std::{fs, mem};
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{self, Cancel, Event, Format};
+use crate::engine::{self, Cancel, Event, Format, Quality};
 use crate::storage;
 
 pub type Id = u64;
@@ -25,6 +25,8 @@ pub struct Download {
     pub folder: PathBuf,
     pub title: Option<String>,
     pub thumbnail: Option<image::Handle>,
+    /// The setting it started with. None before that, and for files from before this was stored.
+    quality: Option<Quality>,
     pub state: State,
     pub cancel: Cancel,
     /// Whether the user was told that it started.
@@ -45,6 +47,13 @@ impl Download {
     }
 }
 
+/// The Download that a Duplicate would repeat.
+pub struct Repeated {
+    pub name: String,
+    pub unfinished: bool,
+    pub same_quality: bool,
+}
+
 /// A Download as it is stored on disk. Without a file or reason it is unfinished.
 #[derive(Serialize, Deserialize)]
 struct Record {
@@ -57,6 +66,9 @@ struct Record {
     reason: Option<String>,
     #[serde(default)]
     folder: Option<PathBuf>,
+    /// Only for completed Downloads, because others start with the quality set by then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quality: Option<Quality>,
 }
 
 /// Every Download in the list, kept on disk until removed or cancelled.
@@ -83,6 +95,7 @@ impl Downloads {
             if let Some(download) = downloads.get_mut(id) {
                 download.title = record.title;
                 download.thumbnail = thumbnail;
+                download.quality = record.quality;
                 download.state = match (record.file, record.reason) {
                     (Some(file), _) => State::Completed { file },
                     (None, Some(reason)) => State::Failed { reason },
@@ -120,6 +133,7 @@ impl Downloads {
             folder,
             title: None,
             thumbnail: None,
+            quality: None,
             state: State::Queued,
             cancel: Cancel::default(),
             announced: false,
@@ -127,11 +141,45 @@ impl Downloads {
         id
     }
 
-    /// Has to be called when a Download starts. It goes to `folder`, unless it continues from a partial
-    /// file in the folder it had before.
-    pub fn move_to(&mut self, id: Id, folder: &Path) {
-        if let Some(download) = self.get_mut(id)
-            && download.folder != folder
+    /// Finds what downloading a video would repeat, preferably a file at the same quality. Deleted files
+    /// do not count, and neither does the Download `except`.
+    pub fn duplicate(
+        &self,
+        video_id: &str,
+        format: Format,
+        quality: Quality,
+        except: Option<Id>,
+    ) -> Option<Repeated> {
+        self.list
+            .iter()
+            .filter(|d| d.video_id == video_id && d.format == format && Some(d.id) != except)
+            .filter(|d| match &d.state {
+                State::Queued | State::Active { .. } => true,
+                State::Completed { file } => file.exists(),
+                State::Failed { .. } => false,
+            })
+            .map(|d| {
+                let unfinished = d.is_unfinished();
+                let same_quality = match d.quality {
+                    // audio ignores the setting
+                    _ if format == Format::Audio => true,
+                    Some(started_with) => started_with == quality,
+                    // one that has yet to start will use the current setting
+                    None => unfinished,
+                };
+                Repeated { name: d.name(), unfinished, same_quality }
+            })
+            .max_by_key(|d| (d.same_quality, !d.unfinished))
+    }
+
+    /// Has to be called when a Download starts, with the quality setting it uses. It goes to
+    /// `folder`, unless it continues from a partial file in the folder it had before.
+    pub fn start(&mut self, id: Id, folder: &Path, quality: Quality) {
+        let Some(download) = self.get_mut(id) else {
+            return;
+        };
+        download.quality = Some(quality);
+        if download.folder != folder
             && !engine::has_partial(&download.folder, &download.video_id, download.format)
         {
             download.folder = folder.to_owned();
@@ -149,6 +197,7 @@ impl Downloads {
         if let Some(index) = self.list.iter().position(|d| d.id == id) {
             let mut download = self.list.remove(index);
             download.state = State::Queued;
+            download.quality = None;
             download.announced = false;
             self.list.push(download);
             self.save();
@@ -270,6 +319,7 @@ impl Downloads {
                     file,
                     reason,
                     folder: Some(d.folder.clone()),
+                    quality: d.quality.filter(|_| matches!(d.state, State::Completed { .. })),
                 }
             })
             .collect();

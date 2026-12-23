@@ -38,6 +38,8 @@ A personal desktop app that sits in the tray and downloads any YouTube video who
 | Other format | Downloaded |
 | Completed, but file deleted | Downloaded |
 
+The quality setting does not apply to audio, so a different one counts as the same. A queued Download is checked again when it starts, and skipped if a file at the quality set by then already exists.
+
 ### Files
 
 - Everything goes into one folder.
@@ -57,6 +59,7 @@ A personal desktop app that sits in the tray and downloads any YouTube video who
 | Download started | Cancel, Pause 1 hour | No |
 | Finished | Open folder | Yes |
 | Failed | None (Retry is in the list) | No |
+| Already downloaded or in the list | None | No |
 | Different quality | Download again | No |
 
 "Pause 1 hour" stops Watching; the current Download continues.
