@@ -94,8 +94,8 @@ Open, Pause (three options) or Resume, Quit.
 - **Clipboard on KDE Wayland:** the `ext-data-control-v1` protocol, which reports changes without window focus.
 - **Folder dialog on Linux:** the desktop's own, through its portal (`org.freedesktop.portal.FileChooser`), so the `.deb` has to depend on `xdg-desktop-portal`.
 - **Tray on Linux:** StatusNotifierItem through `ksni`, avoiding GTK. Registration retries, because at login KDE's tray service may not be ready yet.
-- **Engine:** yt-dlp, run only while downloading, with ffmpeg and Deno. All three ship with the app.
-- **yt-dlp updates:** checked daily on the nightly channel. The updatable copy lives in the user's data folder, since the install folder may be read-only. Each version gets its own folder there, because a running yt-dlp keeps reading its own file. An update is used once it starts and reports its version; a failed one keeps the working version. A check that fails, for example offline, is repeated hourly without telling the user.
+- **Engine:** yt-dlp, run only while downloading or updating it, with ffmpeg and Deno. All three ship with the app.
+- **yt-dlp updates:** checked daily on the nightly channel. The updatable copy lives in the user's data folder, since the install folder may be read-only. Each version gets its own folder there, because a running yt-dlp keeps reading its own file. An update is used once it starts and reports its version; a failed one keeps the working version. If the copy no longer runs when the app starts, the shipped version is used again. A check that fails, for example offline, is repeated hourly without telling the user.
 - **Packaging:** Windows installer and `.deb`, built by GitHub Actions, unsigned. New app versions are installed by hand.
 
 ## Build order

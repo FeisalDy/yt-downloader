@@ -136,3 +136,19 @@ fn a_version_stays_while_a_download_uses_it_and_is_removed_after() {
     assert_eq!(version(&yt_dlp.current()), "2026.04.04");
     assert!(!old.exists());
 }
+
+#[test]
+fn a_copy_that_got_damaged_is_replaced_by_the_shipped_version_which_can_update_again() {
+    let setup = Setup::new("damaged", &becomes("2026.02.02", "exit 1"));
+    let yt_dlp = setup.load();
+    yt_dlp.update_if_due(now());
+    yt_dlp.discard_if_broken();
+    assert_eq!(version(&yt_dlp.current()), "2026.02.02");
+
+    fs::write(&*yt_dlp.current(), "").unwrap();
+    let yt_dlp = setup.load();
+    yt_dlp.discard_if_broken();
+    assert_eq!(version(&yt_dlp.current()), "2026.01.01");
+    yt_dlp.update_if_due(now() + 25 * HOUR);
+    assert_eq!(version(&yt_dlp.current()), "2026.02.02");
+}

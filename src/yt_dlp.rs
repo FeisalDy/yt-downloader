@@ -54,7 +54,24 @@ impl YtDlp {
         self.updated.lock().unwrap().last().unwrap_or(&self.shipped).clone()
     }
 
+    /// Goes back to the shipped version if the updated copy no longer runs, because such a copy
+    /// could not update itself either.
+    pub fn discard_if_broken(&self) {
+        let program = self.current();
+        if program == self.shipped {
+            return;
+        }
+        if let Err(e) = version(&program) {
+            eprintln!("going back to the shipped yt-dlp: {e}");
+            self.updated.lock().unwrap().retain(|updated| *updated != program);
+            if let Some(folder) = program.parent() {
+                let _ = fs::remove_dir_all(folder);
+            }
+        }
+    }
+
     pub fn keep_updated(&self) -> ! {
+        self.discard_if_broken();
         loop {
             self.update_if_due(SystemTime::now());
             // short enough that time spent suspended, which does not count, hardly delays a check
@@ -92,12 +109,8 @@ impl YtDlp {
 
         // yt-dlp compares the checksum of what it fetched itself
         run(&program, &["--ignore-config", "--update-to", "nightly"])?;
-        let version = match run(&program, &["--ignore-config", "--version"]) {
-            Ok(version) if is_version(&version) => version,
-            Ok(printed) => {
-                eprintln!("the updated yt-dlp is broken, its version is {printed:?}");
-                return Ok(());
-            }
+        let version = match version(&program) {
+            Ok(version) => version,
             Err(e) => {
                 eprintln!("the updated yt-dlp is broken: {e}");
                 return Ok(());
@@ -119,7 +132,7 @@ impl YtDlp {
     }
 }
 
-/// The yt-dlp that came with the app.
+/// The yt-dlp that came with the app, which is the first one on the `PATH`.
 pub fn shipped() -> PathBuf {
     env::var_os("PATH")
         .and_then(|path| env::split_paths(&path).map(|folder| folder.join(PROGRAM)).find(|file| file.is_file()))
@@ -136,6 +149,12 @@ fn remove_unused(versions: &mut Vec<Arc<PathBuf>>) {
         }
         used
     });
+}
+
+/// Fails if the program does not work.
+fn version(program: &Path) -> io::Result<String> {
+    let printed = run(program, &["--ignore-config", "--version"])?;
+    if is_version(&printed) { Ok(printed) } else { Err(io::Error::other(format!("its version is {printed:?}"))) }
 }
 
 /// Versions are dates, such as 2026.12.22.232701, so they sort as text.
