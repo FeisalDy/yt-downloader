@@ -10,7 +10,7 @@ use std::{mem, thread};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 
-use crate::yt_dlp::YtDlp;
+use crate::yt_dlp::{self, YtDlp};
 
 const ADULT_AGE: u32 = 18;
 const RETRY_DELAYS: [Duration; 3] =
@@ -332,6 +332,8 @@ fn fetch(
     let mut command = Command::new(&*program);
     command
         .current_dir(partial)
+        // yt-dlp looks for Deno there
+        .env("PATH", yt_dlp::search_path())
         .args(["--ignore-config", "--no-playlist"])
         // a livestream would hold up every later Download until it ends
         // YouTube hands out some age-restricted videos without signing in, but only in low quality

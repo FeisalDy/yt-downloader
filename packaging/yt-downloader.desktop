@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=YT Downloader
+Comment=Downloads the YouTube videos whose links you copy
+Exec=/usr/bin/yt-downloader
+TryExec=/usr/bin/yt-downloader
+Icon=yt-downloader
+Categories=AudioVideo;Network;
+StartupNotify=false

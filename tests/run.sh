@@ -1,21 +1,28 @@
 #!/usr/bin/env bash
 # builds the app and runs every test in docker: unit tests, the engine against YouTube, and
-# headless KDE, X11 and GNOME sessions
-# usage: tests/run.sh [cargo|kde|x11|gnome]    runs only that part
+# headless KDE, X11 and GNOME sessions, and the .deb on a clean Ubuntu, which ends up in target/deb
+# usage: tests/run.sh [cargo|kde|x11|gnome|deb]    runs only that part
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ ${1:-cargo} =~ ^(cargo|kde|x11|gnome)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
+[[ ${1:-cargo} =~ ^(cargo|kde|x11|gnome|deb)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
 
 tag=$(sha256sum tests/Dockerfile | cut -c1-12)
-for target in engine kde gnome; do
+case ${1:-} in
+  cargo) targets=(engine) ;;
+  deb) targets=(engine clean) ;;
+  kde | x11) targets=(engine kde) ;;
+  gnome) targets=(engine gnome) ;;
+  *) targets=(engine clean kde gnome) ;;
+esac
+for target in "${targets[@]}"; do
   docker image inspect "yt-downloader-$target:$tag" >/dev/null 2>&1 \
     || docker build -q --target "$target" -t "yt-downloader-$target:$tag" tests
 done
 
-cargo_in_docker() {
+in_docker() {
   docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/app" -w /app \
     -e HOME=/tmp -e PATH=/app/tests/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    -e CARGO_HOME=/app/target/cargo-home "yt-downloader-engine:$tag" cargo "$@"
+    -e CARGO_HOME=/app/target/cargo-home "yt-downloader-engine:$tag" "$@"
 }
 
 # runs a command in the image of a desktop, which has to print that the test passed
@@ -49,6 +56,14 @@ gnome_session() {
   session gnome 'dbus-run-session -- /app/tests/gnome/session.sh'
 }
 
+deb() {
+  local out
+  in_docker packaging/build-deb.sh || return 1
+  out=$(timeout 600 docker run --rm --init -v "$PWD:/app:ro" "yt-downloader-clean:$tag" /app/tests/deb/install_test.sh 2>&1) || true
+  echo "$out"
+  grep -q "^RESULT PASSED" <<<"$out"
+}
+
 # one after another, because they start too slowly for the tests when they share the processor
 desktops() {
   local failed=0
@@ -58,10 +73,11 @@ desktops() {
   return $failed
 }
 
-cargo_in_docker build -q --release --bins --examples --tests
+in_docker cargo build -q --release --bins --examples --tests
 pids=()
-[[ ${1:-} != cargo ]] && { desktops "$@" & pids+=($!); }
-[[ ${1:-cargo} == cargo ]] && { cargo_in_docker test -q --release --lib --test window --test yt_dlp --test engine -- --include-ignored & pids+=($!); }
+[[ ! ${1:-} =~ ^(cargo|deb)$ ]] && { desktops "$@" & pids+=($!); }
+[[ ${1:-cargo} == cargo ]] && { in_docker cargo test -q --release --lib --test window --test yt_dlp --test engine -- --include-ignored & pids+=($!); }
+[[ ${1:-deb} == deb ]] && { deb & pids+=($!); }
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 exit $failed

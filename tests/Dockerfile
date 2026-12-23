@@ -7,9 +7,21 @@ FROM toolchain AS engine
 RUN DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends ffmpeg unzip >/dev/null
 ADD https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp_linux /usr/local/bin/yt-dlp
 ADD https://github.com/denoland/deno/releases/download/v2.9.10/deno-x86_64-unknown-linux-gnu.zip /tmp/deno.zip
+ADD https://raw.githubusercontent.com/yt-dlp/yt-dlp/2026.12.12/THIRD_PARTY_LICENSES.txt /usr/local/share/licenses/yt-dlp-third-party.txt
+ADD https://raw.githubusercontent.com/denoland/deno/v2.9.10/LICENSE.md /usr/local/share/licenses/deno.md
 RUN echo "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a  /usr/local/bin/yt-dlp" | sha256sum -c \
  && echo "8ce63c0f2940d01c56d01c24669876398f2308ace98791f0648e882e09cb2b63  /tmp/deno.zip" | sha256sum -c \
+ && echo "510233b06ab5222b087d3384ac82ee3f369fde9991fb71e08175d88b72383584  /usr/local/share/licenses/yt-dlp-third-party.txt" | sha256sum -c \
+ && echo "f62497fffecc0852960c8d3e6934b9db86d16396e9b604072e923892cae3a588  /usr/local/share/licenses/deno.md" | sha256sum -c \
+ && chmod 644 /usr/local/share/licenses/* \
  && chmod 755 /usr/local/bin/yt-dlp && unzip -q /tmp/deno.zip -d /usr/local/bin
+
+# still a clean Ubuntu: the packages that tests/deb needs are only downloaded, not installed
+FROM ubuntu:26.04 AS clean
+RUN rm /etc/apt/apt.conf.d/docker-clean && apt-get update -qq \
+ && apt-get install -y -qq --download-only ffmpeg xdg-desktop-portal xdg-utils libwayland-client0 libx11-xcb1 \
+      libxcursor1 libxi6 libxkbcommon-x11-0 systemd desktop-file-utils librsvg2-bin fonts-dejavu-core dbus xvfb \
+      xclip x11-utils >/dev/null
 
 FROM ubuntu:26.04 AS kde
 RUN apt-get update -qq \

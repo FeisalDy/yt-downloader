@@ -1,0 +1,26 @@
+YT Downloader
+  Copyright 2026 FeisalDy
+  https://github.com/FeisalDy/yt-downloader
+
+This package also contains two separate programs, unchanged, as their projects
+released them. Both are in /usr/lib/yt-downloader.
+
+yt-dlp @YT_DLP@
+  yt-dlp itself is in the public domain (Unlicense). This build of it also
+  contains other components. Some of them are under the GNU General Public
+  License, so the program as a whole is under version 3 or later of it, which is
+  in /usr/share/common-licenses/GPL-3. The licence of each component, and where
+  it comes from, is in yt-dlp-third-party.txt.gz next to this file.
+
+  The source code can be downloaded at no charge:
+    yt-dlp:         https://github.com/yt-dlp/yt-dlp/releases/download/@YT_DLP@/yt-dlp.tar.gz
+    its components: the versions listed in
+                    https://github.com/yt-dlp/yt-dlp/tree/@YT_DLP@/bundle
+                    from the addresses in yt-dlp-third-party.txt.gz
+
+Deno @DENO@
+  MIT licence, in deno.md next to this file.
+  Source code: https://github.com/denoland/deno/tree/v@DENO@
+
+ffmpeg is not part of this package. It is installed from Ubuntu, which provides
+its licence and source code.

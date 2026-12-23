@@ -1,0 +1,24 @@
+name: CI
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cargo, kde, x11, gnome, deb]
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/run.sh ${{ matrix.part }}
+      - if: matrix.part == 'deb'
+        uses: actions/upload-artifact@v4
+        with:
+          name: yt-downloader-deb
+          path: target/deb/yt-downloader.deb
+          if-no-files-found: error
