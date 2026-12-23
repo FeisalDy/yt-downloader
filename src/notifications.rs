@@ -12,25 +12,34 @@ use zbus::{MatchRule, message};
 use crate::app::Message;
 use crate::downloads::Id;
 
-/// What the desktop is asked to show. Each Download has at most one notification.
+/// What a notification tells about. There is at most one at a time for each.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub enum About {
+    Download(Id),
+    /// A video whose link was copied again. Separate, so that it does not take the place of the
+    /// Download's own notification or the other way around.
+    Link(String),
+}
+
+/// What the desktop is asked to show.
 #[derive(Debug)]
 pub enum Notification {
-    /// Takes the place of the Download's earlier notification.
+    /// Takes the place of the earlier notification about the same.
     Show {
-        id: Id,
+        about: About,
         title: String,
         text: String,
         /// Labels, and the message each button sends.
         buttons: Vec<(&'static str, Message)>,
     },
-    Close(Id),
+    Close(About),
 }
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
 const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
 
-static SHOWN: Mutex<BTreeMap<Id, Shown>> = Mutex::new(BTreeMap::new());
+static SHOWN: Mutex<BTreeMap<About, Shown>> = Mutex::new(BTreeMap::new());
 
 /// A notification as the desktop knows it.
 struct Shown {
@@ -66,16 +75,16 @@ pub fn run(
     for notification in notifications {
         let mut shown = SHOWN.lock().unwrap();
         match notification {
-            Notification::Show { id, title, text, buttons } => {
-                close(shown.remove(&id));
+            Notification::Show { about, title, text, buttons } => {
+                close(shown.remove(&about));
                 match show(&connection, &title, &text, buttons) {
                     Ok(new) => {
-                        shown.insert(id, new);
+                        shown.insert(about, new);
                     }
                     Err(e) => eprintln!("cannot show a notification: {e}"),
                 }
             }
-            Notification::Close(id) => close(shown.remove(&id)),
+            Notification::Close(about) => close(shown.remove(&about)),
         }
     }
     Ok(())
@@ -137,7 +146,7 @@ fn request_close(shown: &Shown) -> zbus::Result<()> {
     shown.connection.send(&request)
 }
 
-fn pressed_button(signal: &zbus::Message, shown: &BTreeMap<Id, Shown>) -> Option<Message> {
+fn pressed_button(signal: &zbus::Message, shown: &BTreeMap<About, Shown>) -> Option<Message> {
     let header = signal.header();
     let service = header.sender()?;
     let (number, button): (u32, String) = signal.body().deserialize().ok()?;

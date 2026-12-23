@@ -15,7 +15,7 @@ use iced_test::runtime::{Action, task};
 use iced_test::{selector, simulator};
 use yt_downloader::app::{App, Message, StartedDownload};
 use yt_downloader::engine::{Event, Format, Quality};
-use yt_downloader::notifications::Notification;
+use yt_downloader::notifications::{About, Notification};
 
 struct Running {
     app: App,
@@ -508,7 +508,7 @@ fn cancel_in_the_notification_cancels_the_download() {
     assert!(download.cancel.is_cancelled());
     assert!(!partial.exists());
     assert!(!running.shows("Me at the zoo"));
-    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(id)) if id == download.id));
+    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(About::Download(id))) if id == download.id));
 
     // the engine stopping is no failure to tell about
     running.send(Message::Finished(download.id, Err("Cancelled".into())));
@@ -574,7 +574,7 @@ fn a_failed_download_tells_the_reason_and_a_retry_is_announced_again() {
     assert_eq!(running.notified(), ("Me at the zoo".into(), reason.into(), vec![]));
 
     running.click("Retry");
-    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(id)) if id == download.id));
+    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(About::Download(id))) if id == download.id));
     running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
     assert_eq!(running.notified().1, "Download started");
 }
@@ -857,7 +857,7 @@ fn only_the_finished_notification_can_be_silenced() {
     assert_eq!(running.notified().1, "Download started");
     running.send(Message::Finished(download.id, Ok(data.join("video.mp4"))));
     // otherwise it would still say that the Download started
-    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(id)) if id == download.id));
+    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(About::Download(id))) if id == download.id));
     assert!(running.notifications.try_recv().is_err());
 
     let download = running.copy("BBBBBBBBBBB");
@@ -875,4 +875,134 @@ fn damaged_settings_fall_back_to_the_defaults() {
         assert_eq!((download.quality, download.folder), (Quality::P1080, data.join("videos")));
         assert_eq!(data.join("settings.json.damaged").exists(), kept_aside);
     }
+}
+
+#[test]
+fn copying_an_unfinished_download_again_is_skipped_with_a_notification() {
+    let mut running = start(&empty_folder("duplicate-unfinished"));
+    let active = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(active.id, Event::Title("Me at the zoo".into())));
+    running.notified();
+    running.send_link("BBBBBBBBBBB", Instant::now());
+
+    running.send_link("AAAAAAAAAAA", Instant::now());
+    assert_eq!(running.notified(), ("Me at the zoo".into(), "Already in the list".into(), vec![]));
+    // a queued Download gets the quality set when it starts, so that is no difference
+    running.send(Message::SetQuality(Quality::Best));
+    running.send_link("BBBBBBBBBBB", Instant::now());
+    assert_eq!(running.notified(), ("youtu.be/BBBBBBBBBBB".into(), "Already in the list".into(), vec![]));
+
+    running.send(Message::Finished(active.id, Err("This video is private".into())));
+    assert_eq!(running.started_ids(), ["BBBBBBBBBBB"]);
+    // a failed Download is no reason to skip
+    running.allow_five_at_once();
+    running.copy("AAAAAAAAAAA");
+}
+
+#[test]
+fn copying_a_completed_download_again_is_skipped_while_its_file_exists() {
+    let data = empty_folder("duplicate-completed");
+    let file = data.join("video.mp4");
+    fs::write(&file, "video").unwrap();
+    start(&data).complete("AAAAAAAAAAA", "Me at the zoo", &file);
+
+    let mut running = start(&data);
+    assert!(running.ignores("AAAAAAAAAAA"));
+    assert_eq!(running.notified(), ("Me at the zoo".into(), "Already downloaded".into(), vec![]));
+
+    fs::remove_file(&file).unwrap();
+    running.copy("AAAAAAAAAAA");
+    assert!(running.notifications.try_recv().is_err());
+}
+
+#[test]
+fn another_quality_is_downloaded_again_only_when_asked_to() {
+    let data = empty_folder("duplicate-quality");
+    let (old, new) = (data.join("video [1080p].mp4"), data.join("video [720p].mp4"));
+    fs::write(&old, "old").unwrap();
+    start(&data).complete("AAAAAAAAAAA", "Me at the zoo", &old);
+
+    let mut running = start(&data);
+    running.send(Message::SetQuality(Quality::P720));
+    assert!(running.ignores("AAAAAAAAAAA"));
+    let question = "Already downloaded. Download again at the quality set now?";
+    assert_eq!(running.notified(), ("Me at the zoo".into(), question.into(), vec!["Download again"]));
+
+    running.send_link("AAAAAAAAAAA", Instant::now());
+    running.press("Download again");
+    let again = running.started.try_recv().unwrap();
+    assert_eq!((again.video_id.as_str(), again.quality), ("AAAAAAAAAAA", Quality::P720));
+    let closed = running.notifications.try_recv();
+    assert!(matches!(closed, Ok(Notification::Close(About::Link(video_id))) if video_id == "AAAAAAAAAAA"));
+    fs::write(&new, "new").unwrap();
+    running.send(Message::Finished(again.id, Ok(new)));
+    running.notified();
+    assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+
+    // both qualities are there now
+    for quality in [Quality::P720, Quality::P1080] {
+        running.send(Message::SetQuality(quality));
+        assert!(running.ignores("AAAAAAAAAAA"));
+        assert_eq!(running.notified().1, "Already downloaded");
+    }
+}
+
+#[test]
+fn an_active_download_at_another_quality_is_asked_about() {
+    let data = empty_folder("duplicate-active-quality");
+    let mut running = start(&data);
+    let active = running.copy("AAAAAAAAAAA");
+    running.send(Message::SetQuality(Quality::Best));
+    running.send_link("AAAAAAAAAAA", Instant::now());
+    // pausing is about newly copied links only
+    running.send(Message::PauseUntilResumed);
+    running.press("Download again");
+
+    running.send(Message::Finished(active.id, Ok(data.join("video.mp4"))));
+    assert_eq!(running.started.try_recv().unwrap().quality, Quality::Best);
+}
+
+#[test]
+fn download_again_is_skipped_when_the_quality_was_set_back() {
+    let data = empty_folder("duplicate-set-back");
+    let file = data.join("video.mp4");
+    fs::write(&file, "video").unwrap();
+    let mut running = start(&data);
+    running.complete("AAAAAAAAAAA", "Me at the zoo", &file);
+    running.send(Message::SetQuality(Quality::Best));
+    running.send_link("AAAAAAAAAAA", Instant::now());
+    running.send(Message::SetQuality(Quality::P1080));
+
+    running.press("Download again");
+    assert!(running.started.try_recv().is_err());
+}
+
+#[test]
+fn quality_makes_no_difference_to_audio() {
+    let data = empty_folder("duplicate-audio");
+    let file = data.join("audio.m4a");
+    fs::write(&file, "audio").unwrap();
+    let mut running = start(&data);
+    running.send(Message::SetFormat(Format::Audio));
+    running.complete("AAAAAAAAAAA", "Me at the zoo", &file);
+    running.notifications.try_iter().count();
+
+    running.send(Message::SetQuality(Quality::Best));
+    assert!(running.ignores("AAAAAAAAAAA"));
+    assert_eq!(running.notified().1, "Already downloaded");
+    running.send(Message::SetFormat(Format::Video));
+    running.copy("AAAAAAAAAAA");
+}
+
+#[test]
+fn a_completed_download_from_before_its_quality_was_stored_is_asked_about() {
+    let data = empty_folder("duplicate-old-history");
+    let file = data.join("video.mp4");
+    fs::write(&file, "video").unwrap();
+    let old = format!(r#"[{{"video_id": "AAAAAAAAAAA", "title": "Old", "file": {file:?}}}]"#);
+    fs::write(data.join("history.json"), old).unwrap();
+
+    let mut running = start(&data);
+    assert!(running.ignores("AAAAAAAAAAA"));
+    assert_eq!(running.notified().2, ["Download again"]);
 }

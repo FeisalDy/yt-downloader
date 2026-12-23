@@ -354,6 +354,10 @@ check("only the Download from before the pause is saved",
       saved() == sorted([*before, "BRIEFPAUSED [1080p].mp4"]), saved())
 click("Resume")
 check("the tray menu offers to pause after the notification paused", offers(*WATCHING_MENU), menu_items())
+before = saved()
+copy("https://youtu.be/BRIEFPAUSED")
+expect_notification("Video BRIEFPAUSED", "Already downloaded")
+check("a link copied again is not downloaded again", saved() == before, saved())
 
 copy("https://youtu.be/PRIVATEVIDE")
 expect_notification("youtu.be/PRIVATEVIDE", "Download failed: This video is private")
