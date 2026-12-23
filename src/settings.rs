@@ -5,7 +5,7 @@ use std::{io, process};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::Quality;
+use crate::engine::{Format, Quality};
 use crate::storage;
 
 pub const DOWNLOADS_AT_ONCE: RangeInclusive<usize> = 1..=5;
@@ -16,6 +16,7 @@ pub const DOWNLOADS_AT_ONCE: RangeInclusive<usize> = 1..=5;
 struct Choices {
     /// Missing until the user chooses one.
     folder: Option<PathBuf>,
+    format: Format,
     quality: Quality,
     downloads_at_once: usize,
     quit_on_close: bool,
@@ -26,6 +27,7 @@ impl Default for Choices {
     fn default() -> Self {
         Self {
             folder: None,
+            format: Format::Video,
             quality: Quality::P1080,
             downloads_at_once: *DOWNLOADS_AT_ONCE.start(),
             quit_on_close: false,
@@ -60,6 +62,10 @@ impl Settings {
         &self.default_folder
     }
 
+    pub fn format(&self) -> Format {
+        self.choices.format
+    }
+
     pub fn quality(&self) -> Quality {
         self.choices.quality
     }
@@ -85,6 +91,10 @@ impl Settings {
         check_writable(&folder)?;
         self.change(|choices| choices.folder = Some(folder));
         Ok(())
+    }
+
+    pub fn set_format(&mut self, format: Format) {
+        self.change(|choices| choices.format = format);
     }
 
     pub fn set_quality(&mut self, quality: Quality) {

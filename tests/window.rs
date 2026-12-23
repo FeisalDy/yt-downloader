@@ -14,7 +14,7 @@ use iced::{Task, window};
 use iced_test::runtime::{Action, task};
 use iced_test::{selector, simulator};
 use yt_downloader::app::{App, Message, StartedDownload};
-use yt_downloader::engine::{Event, Quality};
+use yt_downloader::engine::{Event, Format, Quality};
 use yt_downloader::notifications::Notification;
 
 struct Running {
@@ -668,6 +668,51 @@ fn quality_applies_to_the_next_download_and_survives_a_restart() {
 }
 
 #[test]
+fn a_download_keeps_the_format_that_was_set_when_its_link_was_copied() {
+    let data = empty_folder("format");
+    let mut running = start(&data);
+    let first = running.copy("AAAAAAAAAAA");
+    assert_eq!(first.format, Format::Video);
+    running.send_link("BBBBBBBBBBB", Instant::now());
+
+    running.click("Settings");
+    running.click("Audio only (M4A)");
+    running.send_link("CCCCCCCCCCC", Instant::now());
+    running.send(Message::Finished(first.id, Ok(data.join("video.mp4"))));
+    assert_eq!(running.started.try_recv().unwrap().format, Format::Video);
+
+    let mut running = start(&data);
+    let second = running.started.try_recv().unwrap();
+    assert_eq!((second.video_id.as_str(), second.format), ("BBBBBBBBBBB", Format::Video));
+    running.send(Message::Finished(second.id, Ok(data.join("video.mp4"))));
+    let third = running.started.try_recv().unwrap();
+    assert_eq!((third.video_id.as_str(), third.format), ("CCCCCCCCCCC", Format::Audio));
+
+    running.send(Message::Finished(third.id, Ok(data.join("audio.m4a"))));
+    assert_eq!(running.copy("DDDDDDDDDDD").format, Format::Audio);
+}
+
+#[test]
+fn both_formats_of_a_video_download_side_by_side_with_their_own_partial_files() {
+    let data = empty_folder("both-formats");
+    let mut running = start(&data);
+    running.allow_five_at_once();
+    let video = running.copy("AAAAAAAAAAA");
+    running.send(Message::SetFormat(Format::Audio));
+    let audio = running.copy("AAAAAAAAAAA");
+    assert_eq!((video.format, audio.format), (Format::Video, Format::Audio));
+
+    let partials = [leave_partial(&data, "AAAAAAAAAAA"), leave_partial(&data, "AAAAAAAAAAA.m4a")];
+    let running_again = start(&data);
+    assert_eq!(running_again.started_ids().len(), 2);
+    assert!(partials.iter().all(|partial| partial.exists()));
+
+    running.send(Message::Cancel(audio.id));
+    assert!(partials[0].exists());
+    assert!(!partials[1].exists());
+}
+
+#[test]
 fn a_chosen_folder_is_used_from_then_on_and_existing_files_stay() {
     let data = empty_folder("folder");
     let (old, new) = (data.join("videos"), data.join("elsewhere"));
@@ -766,6 +811,15 @@ fn a_history_from_before_the_settings_belongs_to_the_default_folder() {
 
     start(&data).click("Remove from list");
     assert!(!partial.exists());
+}
+
+#[test]
+fn a_history_from_before_audio_downloads_is_video() {
+    let data = empty_folder("format-old-history");
+    let old = r#"[{"video_id": "AAAAAAAAAAA", "title": "Old", "file": null}]"#;
+    fs::write(data.join("history.json"), old).unwrap();
+    fs::write(data.join("settings.json"), r#"{"format": "audio"}"#).unwrap();
+    assert_eq!(start(&data).started.try_recv().unwrap().format, Format::Video);
 }
 
 #[test]

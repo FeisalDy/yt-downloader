@@ -14,7 +14,17 @@ const ADULT_AGE: u32 = 18;
 const RETRY_DELAYS: [Duration; 3] =
     [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
 
-/// The highest resolution a Download may have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Format {
+    /// An MP4.
+    #[default]
+    Video,
+    /// An M4A.
+    Audio,
+}
+
+/// The highest resolution a video may have.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub enum Quality {
     #[serde(rename = "720p")]
@@ -55,7 +65,7 @@ pub enum Event {
     Title(String),
     /// A small PNG.
     Thumbnail(Vec<u8>),
-    /// Percentage of the whole Download, video and audio together.
+    /// Percentage of the whole Download, for an MP4 its video and audio together.
     Progress(u8),
 }
 
@@ -199,29 +209,31 @@ impl From<io::Error> for Failure {
 
 struct Fetched {
     file: PathBuf,
-    resolution: u32,
+    /// What to call it, without extension.
+    name: String,
 }
 
-/// Saves one video as an MP4 in `folder` and returns the finished file, or a plain reason why not.
+/// Saves one video as an MP4 or M4A in `folder` and returns the finished file, or a plain reason why not.
 /// Continues from the partial file if the app quit or was offline during an earlier run.
 pub fn download(
     video_id: &str,
     folder: &Path,
+    format: Format,
     quality: Quality,
     cancel: &Cancel,
     mut on_event: impl FnMut(Event),
 ) -> Result<PathBuf, String> {
-    let partial = partials(folder).join(video_id);
+    let partial = partials(folder).join(partial_name(video_id, format));
 
     let result = with_retries(&RETRY_DELAYS, cancel, || {
         on_event(Event::Started);
         create_partial(&partial)?;
-        let fetched = fetch(video_id, &partial, quality, cancel, &mut on_event)?;
+        let fetched = fetch(video_id, &partial, format, quality, cancel, &mut on_event)?;
         Ok(publish(&fetched, folder)?)
     });
 
     if !keeps_partial(&result) {
-        remove_partial(folder, video_id);
+        remove_partial(folder, video_id, format);
     }
     result.map_err(|failure| failure.reason.to_owned())
 }
@@ -236,8 +248,17 @@ fn partials(folder: &Path) -> PathBuf {
     folder.join(".partial")
 }
 
-pub fn has_partial(folder: &Path, video_id: &str) -> bool {
-    partials(folder).join(video_id).exists()
+/// Both formats of a video can be downloading at once, so each has its own partial file.
+pub fn partial_name(video_id: &str, format: Format) -> String {
+    match format {
+        Format::Video => video_id.to_owned(),
+        // a video id never has a dot
+        Format::Audio => format!("{video_id}.m4a"),
+    }
+}
+
+pub fn has_partial(folder: &Path, video_id: &str, format: Format) -> bool {
+    partials(folder).join(partial_name(video_id, format)).exists()
 }
 
 fn create_partial(partial: &Path) -> io::Result<()> {
@@ -245,23 +266,28 @@ fn create_partial(partial: &Path) -> io::Result<()> {
     fs::create_dir_all(partial)
 }
 
-pub fn remove_partial(folder: &Path, video_id: &str) {
+pub fn remove_partial(folder: &Path, video_id: &str, format: Format) {
+    remove_partial_named(folder, &partial_name(video_id, format));
+}
+
+fn remove_partial_named(folder: &Path, name: &str) {
     let partials = partials(folder);
-    let _ = fs::remove_dir_all(partials.join(video_id));
+    let _ = fs::remove_dir_all(partials.join(name));
     let _changing = CHANGING_PARTIALS.lock().unwrap();
     // fails while other Downloads have partial files
     let _ = fs::remove_dir(partials);
 }
 
+/// `keep` is asked with each `partial_name`.
 pub fn remove_partials_except(folder: &Path, keep: impl Fn(&str) -> bool) {
     let Ok(entries) = fs::read_dir(partials(folder)) else {
         return;
     };
     for entry in entries.flatten() {
-        if let Some(video_id) = entry.file_name().to_str()
-            && !keep(video_id)
+        if let Some(name) = entry.file_name().to_str()
+            && !keep(name)
         {
-            remove_partial(folder, video_id);
+            remove_partial_named(folder, name);
         }
     }
 }
@@ -289,6 +315,7 @@ fn with_retries<T>(
 fn fetch(
     video_id: &str,
     partial: &Path,
+    format: Format,
     quality: Quality,
     cancel: &Cancel,
     on_event: impl FnMut(Event),
@@ -302,8 +329,6 @@ fn fetch(
         .args(["--match-filters", &format!("!is_live & age_limit <? {ADULT_AGE}")])
         // a filtered video is not an error to yt-dlp, so this tells why there is no file
         .args(["--print", "pre_process:access %(live_status)s %(age_limit|0)s"])
-        .args(["--format", &quality.format(), "--format-sort", quality.preference()])
-        .args(["--merge-output-format", "mp4", "--remux-video", "mp4"])
         // leaves room for the resolution and number within the 255 bytes a file name may have
         .args(["--output", "%(title).200B.%(ext)s"])
         .arg("--write-thumbnail")
@@ -312,7 +337,21 @@ fn fetch(
         .args(["--print", "before_dl:title %(title)s"])
         .args(["--print", "before_dl:size %(filesize,filesize_approx|0)s"])
         .args(["--print", "after_move:resolution %(width)s %(height)s"])
-        .args(["--print", "after_move:file %(filepath)s"])
+        .args(["--print", "after_move:file %(filepath)s"]);
+    match format {
+        Format::Video => command
+            .args(["--format", &quality.format(), "--format-sort", quality.preference()])
+            .args(["--merge-output-format", "mp4", "--remux-video", "mp4"]),
+        Format::Audio => command
+            .args(["--format", "ba/b", "--format-sort", "lang,acodec:aac"])
+            // converts only what is not AAC already
+            .args(["--extract-audio", "--audio-format", "m4a"])
+            .args(["--embed-metadata", "--embed-thumbnail"])
+            // when these are missing, yt-dlp would fill in the channel or series; an empty value stops that
+            .args(["--parse-metadata", "%(artist|)s:(?P<meta_artist>.*)"])
+            .args(["--parse-metadata", "%(album|)s:(?P<meta_album>.*)"]),
+    };
+    command
         .arg(format!("https://www.youtube.com/watch?v={video_id}"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -346,7 +385,7 @@ fn fetch(
         if let Some(refused) = output.refused.take() {
             return Err(refused);
         }
-        if let Some(fetched) = output.fetched() {
+        if let Some(fetched) = output.fetched(format) {
             return Ok(fetched);
         }
     }
@@ -359,7 +398,7 @@ struct YtDlpOutput<'a, F> {
     partial: &'a Path,
     on_event: F,
     size: f64,
-    // video and audio are fetched one after the other
+    // the video and audio of an MP4 are fetched one after the other
     earlier_files: f64,
     percent: Option<u8>,
     resolution: Option<u32>,
@@ -419,8 +458,14 @@ impl<'a, F: FnMut(Event)> YtDlpOutput<'a, F> {
         }
     }
 
-    fn fetched(self) -> Option<Fetched> {
-        Some(Fetched { file: self.file?, resolution: self.resolution? })
+    fn fetched(self, format: Format) -> Option<Fetched> {
+        let file = self.file?;
+        let title = file.file_stem()?.to_string_lossy();
+        let name = match format {
+            Format::Video => format!("{title} [{}p]", self.resolution?),
+            Format::Audio => title.into_owned(),
+        };
+        Some(Fetched { file, name })
     }
 }
 
@@ -466,13 +511,13 @@ fn resolution(width: u32, height: u32) -> u32 {
 
 /// Moves the file into `folder` without ever overwriting another one.
 fn publish(fetched: &Fetched, folder: &Path) -> io::Result<PathBuf> {
-    let title = fetched.file.file_stem().unwrap_or_default().to_string_lossy();
-    let name = format!("{title} [{}p]", fetched.resolution);
+    let name = &fetched.name;
+    let extension = fetched.file.extension().unwrap_or_default().to_string_lossy();
     let mut number = 1;
     loop {
         let target = folder.join(match number {
-            1 => format!("{name}.mp4"),
-            n => format!("{name} ({n}).mp4"),
+            1 => format!("{name}.{extension}"),
+            n => format!("{name} ({n}).{extension}"),
         });
         // creating the file first claims the name; the rename then only replaces our own empty file
         match File::create_new(&target) {
@@ -562,7 +607,7 @@ mod tests {
                 scope.spawn(move || {
                     for _ in 0..2000 {
                         create_partial(&partials(folder).join(video_id)).unwrap();
-                        remove_partial(folder, video_id);
+                        remove_partial(folder, video_id, Format::Video);
                     }
                 });
             }
