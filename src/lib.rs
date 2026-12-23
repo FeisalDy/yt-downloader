@@ -10,3 +10,4 @@ pub mod settings;
 pub mod storage;
 pub mod tray;
 pub mod watching;
+pub mod yt_dlp;

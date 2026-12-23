@@ -10,6 +10,8 @@ use std::{mem, thread};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 
+use crate::yt_dlp::YtDlp;
+
 const ADULT_AGE: u32 = 18;
 const RETRY_DELAYS: [Duration; 3] =
     [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
@@ -216,6 +218,7 @@ struct Fetched {
 /// Saves one video as an MP4 or M4A in `folder` and returns the finished file, or a plain reason why not.
 /// Audio ignores `quality`. Continues from the partial file if the app quit or was offline during an earlier run.
 pub fn download(
+    yt_dlp: &YtDlp,
     video_id: &str,
     folder: &Path,
     format: Format,
@@ -228,7 +231,7 @@ pub fn download(
     let result = with_retries(&RETRY_DELAYS, cancel, || {
         on_event(Event::Started);
         create_partial(&partial)?;
-        let fetched = fetch(video_id, &partial, format, quality, cancel, &mut on_event)?;
+        let fetched = fetch(yt_dlp, video_id, &partial, format, quality, cancel, &mut on_event)?;
         Ok(publish(&fetched, folder)?)
     });
 
@@ -313,6 +316,7 @@ fn with_retries<T>(
 }
 
 fn fetch(
+    yt_dlp: &YtDlp,
     video_id: &str,
     partial: &Path,
     format: Format,
@@ -323,7 +327,9 @@ fn fetch(
     if format == Format::Audio {
         remove_half_converted(partial)?;
     }
-    let mut command = Command::new("yt-dlp");
+    // held until it ends, so that an update does not remove it
+    let program = yt_dlp.current();
+    let mut command = Command::new(&*program);
     command
         .current_dir(partial)
         .args(["--ignore-config", "--no-playlist"])

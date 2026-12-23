@@ -1,6 +1,6 @@
 use std::cell::Cell;
 use std::error::Error;
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
 use std::{process, thread};
 
 use iced::{Subscription, Task, system, window};
@@ -9,6 +9,7 @@ use rustix::process::{Signal, kill_current_process_group, setpgid};
 use yt_downloader::app::{App, Message, StartedDownload};
 use yt_downloader::clipboard::{Clipboard, CopiedText};
 use yt_downloader::instance::Instance;
+use yt_downloader::yt_dlp::{self, YtDlp};
 use yt_downloader::{engine, link, notifications, tray};
 
 fn main() {
@@ -32,6 +33,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .join("YT Downloader");
     let data = dirs::data_dir().ok_or("cannot find the data folder")?.join("yt-downloader");
     let clipboard = Clipboard::connect()?;
+    let yt_dlp = Arc::new(YtDlp::load(&data, yt_dlp::shipped()));
     let (messages, inbox) = unbounded();
     let (engine, started) = mpsc::channel::<StartedDownload>();
 
@@ -55,12 +57,17 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     });
     thread::spawn({
+        let yt_dlp = yt_dlp.clone();
+        move || yt_dlp.keep_updated()
+    });
+    thread::spawn({
         let messages = messages.clone();
         move || {
             for StartedDownload { id, video_id, folder, format, quality, cancel } in started {
                 let messages = messages.clone();
+                let yt_dlp = yt_dlp.clone();
                 thread::spawn(move || {
-                    let result = engine::download(&video_id, &folder, format, quality, &cancel, |event| {
+                    let result = engine::download(&yt_dlp, &video_id, &folder, format, quality, &cancel, |event| {
                         send(&messages, Message::Engine(id, event));
                     });
                     send(&messages, Message::Finished(id, result));

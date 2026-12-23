@@ -2,11 +2,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use yt_downloader::engine::{self, Cancel, Event, Format, Quality};
+use yt_downloader::yt_dlp::{self, YtDlp};
+
+/// The version in tests/Dockerfile, never updated.
+fn shipped() -> YtDlp {
+    YtDlp::load(Path::new("/nonexistent"), yt_dlp::shipped())
+}
 
 fn download(video_id: &str, folder: &Path) -> Result<PathBuf, String> {
-    engine::download(video_id, folder, Format::Video, Quality::P1080, &Cancel::default(), |_| {})
+    engine::download(&shipped(), video_id, folder, Format::Video, Quality::P1080, &Cancel::default(), |_| {})
 }
 
 fn empty_folder(name: &str) -> PathBuf {
@@ -53,7 +60,7 @@ fn a_4k_video_is_saved_as_a_1080p_h264_mp4() {
 fn quality_limits_or_raises_the_resolution() {
     for (quality, name, size) in [(Quality::P720, "[720p].mp4", "1280,720"), (Quality::Best, "[2160p].mp4", "3840,2160")] {
         let folder = empty_folder(name);
-        let file = engine::download("n5cW4FpGvhI", &folder, Format::Video, quality, &Cancel::default(), |_| {}).unwrap();
+        let file = engine::download(&shipped(), "n5cW4FpGvhI", &folder, Format::Video, quality, &Cancel::default(), |_| {}).unwrap();
 
         assert!(file.to_str().unwrap().ends_with(name), "{file:?}");
         assert_eq!(probe(&file, "v:0", "stream=width,height"), size);
@@ -87,7 +94,7 @@ fn a_file_with_the_same_name_is_kept() {
 }
 
 fn download_audio(video_id: &str, folder: &Path) -> PathBuf {
-    engine::download(video_id, folder, Format::Audio, Quality::P1080, &Cancel::default(), |_| {}).unwrap()
+    engine::download(&shipped(), video_id, folder, Format::Audio, Quality::P1080, &Cancel::default(), |_| {}).unwrap()
 }
 
 fn tag(file: &Path, name: &str) -> String {
@@ -200,7 +207,7 @@ fn cancelling_an_active_download_removes_its_partial_file() {
     let folder = empty_folder("cancel");
     let cancel = Cancel::default();
     let mut partial_existed = false;
-    let result = engine::download("n5cW4FpGvhI", &folder, Format::Video, Quality::P1080, &cancel, |event| {
+    let result = engine::download(&shipped(), "n5cW4FpGvhI", &folder, Format::Video, Quality::P1080, &cancel, |event| {
         if let Event::Progress(percent) = event {
             assert!(percent < 100, "cancelled too late");
             partial_existed = folder.join(".partial/n5cW4FpGvhI").exists();
@@ -222,7 +229,7 @@ fn cancelling_a_queued_download_removes_what_an_earlier_run_left() {
     let cancel = Cancel::default();
     cancel.cancel();
 
-    let result = engine::download("AAAAAAAAAAA", &folder, Format::Video, Quality::P1080, &cancel, |event| panic!("{event:?}"));
+    let result = engine::download(&shipped(), "AAAAAAAAAAA", &folder, Format::Video, Quality::P1080, &cancel, |event| panic!("{event:?}"));
 
     assert_eq!(result.unwrap_err(), "Cancelled");
     assert!(names_in(&folder).is_empty());
@@ -233,7 +240,7 @@ fn cancelling_a_queued_download_removes_what_an_earlier_run_left() {
 fn title_thumbnail_and_progress_are_reported_while_downloading() {
     let folder = empty_folder("events");
     let mut events = Vec::new();
-    engine::download("jNQXAC9IVRw", &folder, Format::Video, Quality::P1080, &Cancel::default(), |event| {
+    engine::download(&shipped(), "jNQXAC9IVRw", &folder, Format::Video, Quality::P1080, &Cancel::default(), |event| {
         // Started comes before anything exists
         if event == Event::Started {
             return events.push(event);
@@ -258,4 +265,18 @@ fn title_thumbnail_and_progress_are_reported_while_downloading() {
     assert!(percents.len() > 3, "{percents:?}");
     assert!(percents.is_sorted(), "{percents:?}");
     assert!(*percents.last().unwrap() >= 95, "{percents:?}");
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn yt_dlp_is_updated_to_a_nightly_version_that_can_download() {
+    let data = empty_folder("update-data");
+    let yt_dlp = YtDlp::load(&data, yt_dlp::shipped());
+    yt_dlp.update_if_due(SystemTime::now());
+
+    let updated = yt_dlp.current();
+    assert!(updated.starts_with(&data), "{updated:?}");
+    let folder = empty_folder("update");
+    engine::download(&yt_dlp, "jNQXAC9IVRw", &folder, Format::Video, Quality::P1080, &Cancel::default(), |_| {}).unwrap();
+    assert_eq!(names_in(&folder), ["Me at the zoo [240p].mp4"]);
 }
