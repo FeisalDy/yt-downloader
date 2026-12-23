@@ -3,10 +3,10 @@ use std::error::Error;
 use std::sync::mpsc;
 use std::{process, thread};
 
-use iced::{Task, system};
+use iced::{Subscription, Task, system, window};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use rustix::process::{Signal, kill_current_process_group, setpgid};
-use yt_downloader::app::{App, Message, QueuedDownload};
+use yt_downloader::app::{App, Message, StartedDownload};
 use yt_downloader::clipboard::{Clipboard, CopiedText};
 use yt_downloader::instance::Instance;
 use yt_downloader::{engine, link, notifications, tray};
@@ -33,7 +33,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let data = dirs::data_dir().ok_or("cannot find the data folder")?.join("yt-downloader");
     let clipboard = Clipboard::connect()?;
     let (messages, inbox) = unbounded();
-    let (queue, queued) = mpsc::channel::<QueuedDownload>();
+    let (engine, started) = mpsc::channel::<StartedDownload>();
 
     let (tray, paused) = mpsc::channel();
     let (notifier, notified) = mpsc::channel();
@@ -56,13 +56,15 @@ fn run() -> Result<(), Box<dyn Error>> {
     });
     thread::spawn({
         let messages = messages.clone();
-        let folder = folder.clone();
         move || {
-            for QueuedDownload { id, video_id, cancel } in queued {
-                let result = engine::download(&video_id, &folder, &cancel, |event| {
-                    send(&messages, Message::Engine(id, event));
+            for StartedDownload { id, video_id, folder, quality, cancel } in started {
+                let messages = messages.clone();
+                thread::spawn(move || {
+                    let result = engine::download(&video_id, &folder, quality, &cancel, |event| {
+                        send(&messages, Message::Engine(id, event));
+                    });
+                    send(&messages, Message::Finished(id, result));
                 });
-                send(&messages, Message::Finished(id, result));
             }
         }
     });
@@ -75,11 +77,16 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // iced asks for a function it could call again, but calls it once
     let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
-    let start = Cell::new(Some((App::load(data, &folder, queue, tray, notifier), tasks)));
+    let start = Cell::new(Some((App::load(data, folder, engine, tray, notifier), tasks)));
     iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
         .title("YT Downloader")
         .theme(App::theme)
-        .subscription(|_| system::theme_changes().map(Message::SystemTheme))
+        .subscription(|_| {
+            Subscription::batch([
+                system::theme_changes().map(Message::SystemTheme),
+                window::close_events().map(Message::WindowClosed),
+            ])
+        })
         .run()?;
     Ok(())
 }

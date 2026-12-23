@@ -364,6 +364,35 @@ click("Quit")
 check("Quit ends the app while a notification is shown", pump(lambda: downloader.poll() is not None))
 check("Quit closes the notification, whose buttons would do nothing", pump(lambda: closed_by_app(number)))
 
+SETTINGS = Path.home() / ".local/share/yt-downloader/settings.json"
+SETTINGS.write_text('{"downloads_at_once": 2, "quit_on_close": true}')
+start()
+check("the Download from before quitting is finished", pump(lambda: "SLOWATQUIT1 [1080p].mp4" in saved()), saved())
+copy("https://youtu.be/SLOWBOTH001")
+copy("https://youtu.be/SLOWBOTH002")
+copy("https://youtu.be/SLOWBOTH003")
+check("two Downloads run at once when set to", pump(lambda: len(engine_processes()) == 4), engine_processes())
+pump(lambda: False, 0.5)
+check("a third one waits", len(engine_processes()) == 4, engine_processes())
+click("Open")
+check("the window opens", pump(lambda: len(windows()) == 1), windows())
+click("Open")
+pump(lambda: False, 1)
+check("opening it again does not quit", downloader.poll() is None and len(windows()) == 1, windows())
+close_window()
+check("closing the window quits when set to", pump(lambda: downloader.poll() is not None))
+check("closing the window stops the engine", pump(lambda: not engine_processes()), engine_processes())
+
+for outcome, uri, expected in ((0, "file:///tmp/My%20videos", 'Ok(Some("/tmp/My videos"))'), (1, "", "Ok(None)")):
+    portal = subprocess.Popen([sys.executable, "/app/tests/kde/portal.py", str(outcome), uri],
+                              stdout=subprocess.PIPE, text=True)
+    portal.stdout.readline()
+    chosen = subprocess.run([f"{BIN}/examples/choose_folder"], capture_output=True, text=True, timeout=10)
+    check(f"the folder dialog answers {expected}", chosen.stdout.strip() == expected, chosen)
+    portal.kill()
+    asked = portal.stdout.read().strip()
+    check("the dialog is asked for a folder", asked == r"Choose the download folder True b'/tmp\x00'", asked)
+
 for process in (monitor, downloader, shell, kded):
     process.terminate()
 print(f"RESULT {'FAILED' if failures else 'PASSED'} ({failures} failures)", flush=True)
