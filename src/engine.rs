@@ -37,7 +37,7 @@ pub enum Quality {
 
 impl Quality {
     /// What yt-dlp may choose from.
-    fn format(self) -> String {
+    fn selector(self) -> String {
         let filter = match self {
             // bounding both sides also keeps out 1440p ultrawide videos, which are under 1080 pixels high
             Self::P720 => "[width<=?1280][height<=?1280]",
@@ -214,7 +214,7 @@ struct Fetched {
 }
 
 /// Saves one video as an MP4 or M4A in `folder` and returns the finished file, or a plain reason why not.
-/// Continues from the partial file if the app quit or was offline during an earlier run.
+/// Audio ignores `quality`. Continues from the partial file if the app quit or was offline during an earlier run.
 pub fn download(
     video_id: &str,
     folder: &Path,
@@ -320,6 +320,9 @@ fn fetch(
     cancel: &Cancel,
     on_event: impl FnMut(Event),
 ) -> Result<Fetched, Failure> {
+    if format == Format::Audio {
+        remove_half_converted(partial)?;
+    }
     let mut command = Command::new("yt-dlp");
     command
         .current_dir(partial)
@@ -340,7 +343,7 @@ fn fetch(
         .args(["--print", "after_move:file %(filepath)s"]);
     match format {
         Format::Video => command
-            .args(["--format", &quality.format(), "--format-sort", quality.preference()])
+            .args(["--format", &quality.selector(), "--format-sort", quality.preference()])
             .args(["--merge-output-format", "mp4", "--remux-video", "mp4"]),
         Format::Audio => command
             .args(["--format", "ba/b", "--format-sort", "lang,acodec:aac"])
@@ -348,7 +351,7 @@ fn fetch(
             .args(["--extract-audio", "--audio-format", "m4a"])
             .args(["--embed-metadata", "--embed-thumbnail"])
             // when these are missing, yt-dlp would fill in the channel or series; an empty value stops that
-            .args(["--parse-metadata", "%(artist|)s:(?P<meta_artist>.*)"])
+            .args(["--parse-metadata", "%(artists|)l:(?P<meta_artist>.*)"])
             .args(["--parse-metadata", "%(album|)s:(?P<meta_album>.*)"]),
     };
     command
@@ -385,12 +388,36 @@ fn fetch(
         if let Some(refused) = output.refused.take() {
             return Err(refused);
         }
+        // yt-dlp only warns when it cannot get the cover
+        if format == Format::Audio && find_thumbnail(partial).is_none() {
+            return Err(Failure::temporary("The cover art could not be downloaded"));
+        }
         if let Some(fetched) = output.fetched(format) {
             return Ok(fetched);
         }
     }
     eprintln!("{video_id}: yt-dlp ended with {status}: {errors}");
     Err(Failure::from_output(&errors))
+}
+
+/// Quitting can cut off a conversion or a thumbnail, and yt-dlp would take what is left for finished.
+/// What was downloaded before converting stays.
+fn remove_half_converted(partial: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(partial)? {
+        let file = entry?.path();
+        if is_thumbnail(&file) || file.extension().is_some_and(|e| e == "m4a") {
+            fs::remove_file(file)?;
+        }
+    }
+    Ok(())
+}
+
+fn is_thumbnail(file: &Path) -> bool {
+    file.extension().is_some_and(|e| e == "webp" || e == "jpg" || e == "png")
+}
+
+fn find_thumbnail(partial: &Path) -> Option<PathBuf> {
+    fs::read_dir(partial).ok()?.flatten().map(|entry| entry.path()).find(|file| is_thumbnail(file))
 }
 
 /// Follows what yt-dlp prints while it runs.
@@ -483,13 +510,9 @@ fn refusal(printed: &str) -> Option<Failure> {
 
 /// Shrinks the thumbnail yt-dlp saved. Done here because yt-dlp fails the whole video if this fails.
 fn read_thumbnail(partial: &Path) -> Option<Vec<u8>> {
-    let mut files = fs::read_dir(partial).ok()?.flatten().map(|entry| entry.path());
-    let original = files.find(|file| {
-        file.extension().is_some_and(|e| e == "webp" || e == "jpg" || e == "png")
-    })?;
     let output = Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
-        .arg(original)
+        .arg(find_thumbnail(partial)?)
         // twice the size shown in the window, for high-resolution screens
         .args(["-vf", "scale=240:-2", "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "-"])
         .stdin(Stdio::null())

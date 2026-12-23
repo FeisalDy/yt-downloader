@@ -130,6 +130,25 @@ fn audio_of_an_ordinary_video_has_a_title_and_cover_but_no_artist_or_album() {
 
 #[test]
 #[ignore = "needs internet"]
+fn audio_left_half_converted_by_quitting_is_not_taken_for_finished() {
+    let folder = empty_folder("half-converted");
+    let partial = folder.join(".partial/jNQXAC9IVRw.m4a");
+    fs::create_dir_all(&partial).unwrap();
+    let made = Command::new("ffmpeg")
+        .args(["-v", "error", "-f", "lavfi", "-i", "sine", "-t", "1", "-c:a", "aac"])
+        .arg(partial.join("Me at the zoo.m4a"))
+        .status()
+        .unwrap();
+    assert!(made.success());
+
+    let file = download_audio("jNQXAC9IVRw", &folder);
+
+    let seconds: f64 = probe(&file, "a:0", "format=duration").parse().unwrap();
+    assert!(seconds > 18.0, "{seconds}");
+}
+
+#[test]
+#[ignore = "needs internet"]
 fn a_failed_download_leaves_nothing_behind() {
     let folder = empty_folder("failed");
     let error = download("AAAAAAAAAAA", &folder).unwrap_err();
