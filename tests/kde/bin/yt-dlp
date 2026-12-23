@@ -1,13 +1,15 @@
 #!/bin/sh
-# stands in for yt-dlp: "downloads" <id>.mp4 at once, or never finishes for ids starting with SLOW
+# stands in for yt-dlp: "downloads" <id>.mp4 at once
+# ids starting with SLOW never finish, unless an earlier run left a partial file; FLAKY ones fail the first time
 for url; do :; done
 id=${url#*watch?v=}
 echo "title Video $id"
 echo "size 100"
 echo "progress downloading 50"
-echo video > "$id.mp4"
 case $id in
-  SLOW*) sleep 1000 & wait ;;
+  SLOW*) [ -e "$id.part" ] || { echo half > "$id.part"; sleep 1000 & wait; } ;;
+  FLAKY*) [ -e "$id.part" ] || { echo half > "$id.part"; echo "ERROR: Failed to resolve 'www.youtube.com'" >&2; exit 1; } ;;
 esac
+echo video > "$id.mp4"
 echo "resolution 1920 1080"
 echo "file $PWD/$id.mp4"

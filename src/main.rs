@@ -12,7 +12,7 @@ use yt_downloader::instance::Instance;
 use yt_downloader::{engine, link, tray};
 
 fn main() {
-    // our own process group, so that quitting also stops yt-dlp and whatever it started
+    // our own process group, so that quitting also stops whatever we started
     // fails only if we already lead a session, and then the group is ours anyway
     let _ = setpgid(None, None);
 
@@ -47,11 +47,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     thread::spawn({
         let messages = messages.clone();
         move || {
-            for QueuedDownload { id, video_id } in queued {
-                let result = engine::download(&video_id, &folder, |event| {
+            for QueuedDownload { id, video_id, cancel } in queued {
+                let result = engine::download(&video_id, &folder, &cancel, |event| {
                     send(&messages, Message::Engine(id, event));
                 });
-                send(&messages, Message::Finished(id, result.map_err(|e| e.to_string())));
+                send(&messages, Message::Finished(id, result));
             }
         }
     });
@@ -88,6 +88,7 @@ fn send(messages: &UnboundedSender<Message>, message: Message) {
 }
 
 fn quit() {
+    engine::stop_for_quit();
     let _ = kill_current_process_group(Signal::TERM);
     process::exit(0);
 }

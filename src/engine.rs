@@ -1,8 +1,13 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::thread;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
+use std::{mem, thread};
+
+use rustix::process::{Pid, Signal, kill_process_group};
 
 // bounding both sides also keeps out 1440p ultrawide videos, which are under 1080 pixels high
 const FORMAT: &str = "bv*[width<=?1920][height<=?1920]+ba/b[width<=?1920][height<=?1920]";
@@ -19,36 +24,185 @@ pub enum Event {
     Progress(u8),
 }
 
+const RETRY_DELAYS: [Duration; 3] =
+    [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
+
+/// Process groups of every running yt-dlp.
+static RUNNING: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+
+/// Stops all engine processes because the app is quitting. Partial files stay for the next start.
+pub fn stop_for_quit() {
+    let running = RUNNING.lock().unwrap();
+    for group in running.iter() {
+        let _ = kill_process_group(*group, Signal::TERM);
+    }
+    // never unlocked, or `download` would take this for a failure and remove the partial file
+    mem::forget(running);
+}
+
+/// Cancels one Download from any thread, before or while it runs.
+#[derive(Debug, Clone, Default)]
+pub struct Cancel(Arc<(Mutex<CancelState>, Condvar)>);
+
+#[derive(Debug, Default)]
+struct CancelState {
+    cancelled: bool,
+    running: Option<Pid>,
+}
+
+impl Cancel {
+    pub fn cancel(&self) {
+        let (state, changed) = &*self.0;
+        let mut state = state.lock().unwrap();
+        state.cancelled = true;
+        if let Some(group) = state.running {
+            let _ = kill_process_group(group, Signal::TERM);
+        }
+        changed.notify_all();
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.0.lock().unwrap().cancelled
+    }
+
+    /// Waits, but not longer than until cancelled.
+    fn sleep(&self, duration: Duration) {
+        let (state, changed) = &*self.0;
+        let _ = changed.wait_timeout_while(state.lock().unwrap(), duration, |s| !s.cancelled);
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct Failure {
+    reason: &'static str,
+    /// Whether trying again could help.
+    temporary: bool,
+}
+
+impl Failure {
+    const CANCELLED: Self = Self::permanent("Cancelled");
+    const LIVE: Self = Self::permanent("Live and upcoming videos cannot be downloaded");
+    const AGE_RESTRICTED: Self = Self::permanent("This video is age-restricted");
+
+    const fn permanent(reason: &'static str) -> Self {
+        Self { reason, temporary: false }
+    }
+
+    const fn temporary(reason: &'static str) -> Self {
+        Self { reason, temporary: true }
+    }
+
+    /// Finds the plain reason in what yt-dlp or the system reported.
+    fn from_output(output: &str) -> Self {
+        // warnings mention causes that did not make it fail
+        let errors: Vec<_> = output.lines().filter(|line| line.starts_with("ERROR:")).collect();
+        let error = if errors.is_empty() { output.to_owned() } else { errors.join("\n") };
+        let error = error.to_lowercase();
+        let has = |texts: &[&str]| texts.iter().any(|text| error.contains(text));
+
+        if has(&["private video"]) {
+            Self::permanent("This video is private")
+        } else if has(&["channel's members", "members-only"]) {
+            Self::permanent("This video is for channel members only")
+        } else if has(&["confirm your age", "age-restricted"]) {
+            Self::AGE_RESTRICTED
+        } else if has(&["live event will begin", "premieres in", "premiere will begin"]) {
+            Self::LIVE
+        } else if has(&["in your country"]) {
+            Self::permanent("This video is not available in your country")
+        } else if has(&["video is unavailable", "video unavailable", "video is not available",
+            "recording is not available", "has been removed", "been terminated"])
+        {
+            Self::permanent("This video is unavailable")
+        } else if has(&["no space left"]) {
+            Self::permanent("The disk is full")
+        } else if has(&["permission denied", "read-only file system"]) {
+            Self::permanent("The download folder cannot be written to")
+        } else if has(&["not a bot"]) {
+            Self::temporary("YouTube is refusing downloads right now")
+        } else if has(&["failed to resolve", "network is unreachable", "no route to host",
+            "connection refused", "connection reset", "timed out"])
+        {
+            Self::temporary("No internet connection")
+        } else {
+            Self::temporary("Something went wrong")
+        }
+    }
+}
+
+impl From<io::Error> for Failure {
+    fn from(error: io::Error) -> Self {
+        eprintln!("{error}");
+        Self::from_output(&error.to_string())
+    }
+}
+
 struct Fetched {
     file: PathBuf,
     resolution: u32,
 }
 
-/// Saves one video as an MP4 in `folder` and returns the finished file.
+/// Saves one video as an MP4 in `folder` and returns the finished file, or a plain reason why not.
+/// Continues from the partial file if the app quit during an earlier run.
 pub fn download(
     video_id: &str,
     folder: &Path,
+    cancel: &Cancel,
     mut on_event: impl FnMut(Event),
-) -> io::Result<PathBuf> {
-    on_event(Event::Started);
+) -> Result<PathBuf, String> {
     // inside the folder, so that the finished file can be renamed into place
     let partials = folder.join(".partial");
     let partial = partials.join(video_id);
-    fs::create_dir_all(&partial)?;
 
-    let result = fetch(video_id, &partial, on_event).and_then(|fetched| publish(&fetched, folder));
+    let result = with_retries(&RETRY_DELAYS, cancel, || {
+        on_event(Event::Started);
+        fs::create_dir_all(&partial)?;
+        let fetched = fetch(video_id, &partial, cancel, &mut on_event)?;
+        Ok(publish(&fetched, folder)?)
+    });
 
     let _ = fs::remove_dir_all(&partial);
     let _ = fs::remove_dir(&partials);
-    result
+    result.map_err(|failure| failure.reason.to_owned())
 }
 
-fn fetch(video_id: &str, partial: &Path, on_event: impl FnMut(Event)) -> io::Result<Fetched> {
-    let mut child = Command::new("yt-dlp")
+fn with_retries<T>(
+    delays: &[Duration],
+    cancel: &Cancel,
+    mut attempt: impl FnMut() -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    let mut delays = delays.iter();
+    loop {
+        if cancel.is_cancelled() {
+            return Err(Failure::CANCELLED);
+        }
+        match attempt() {
+            Err(failure) if failure.temporary => match delays.next() {
+                Some(delay) => cancel.sleep(*delay),
+                None => return Err(failure),
+            },
+            result => return result,
+        }
+    }
+}
+
+fn fetch(
+    video_id: &str,
+    partial: &Path,
+    cancel: &Cancel,
+    on_event: impl FnMut(Event),
+) -> Result<Fetched, Failure> {
+    let mut command = Command::new("yt-dlp");
+    command
         .current_dir(partial)
+        // its own group, so that cancelling also stops whatever yt-dlp started
+        .process_group(0)
         .args(["--ignore-config", "--no-playlist"])
         // a livestream would hold up every later Download until it ends
-        .args(["--match-filters", "!is_live"])
+        // YouTube hands out some age-restricted videos without signing in, but only in low quality
+        .args(["--match-filters", "!is_live & age_limit <? 18"])
+        // a filtered video is not an error to yt-dlp, so this tells why there is no file
+        .args(["--print", "pre_process:access %(live_status)s %(age_limit|0)s"])
         .args(["--format", FORMAT, "--format-sort", PREFERENCE])
         .args(["--merge-output-format", "mp4", "--remux-video", "mp4"])
         // leaves room for the resolution and number within the 255 bytes a file name may have
@@ -63,9 +217,23 @@ fn fetch(video_id: &str, partial: &Path, on_event: impl FnMut(Event)) -> io::Res
         .arg(format!("https://www.youtube.com/watch?v={video_id}"))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| io::Error::new(e.kind(), format!("cannot run yt-dlp: {e}")))?;
+        .stderr(Stdio::piped());
+
+    let (mut child, group) = {
+        let mut running = RUNNING.lock().unwrap();
+        let mut state = cancel.0.0.lock().unwrap();
+        if state.cancelled {
+            return Err(Failure::CANCELLED);
+        }
+        let child = command.spawn().map_err(|e| {
+            eprintln!("cannot run yt-dlp: {e}");
+            Failure::permanent("yt-dlp cannot be started")
+        })?;
+        let group = Pid::from_child(&child);
+        running.push(group);
+        state.running = Some(group);
+        (child, group)
+    };
 
     // read on the side, or yt-dlp would block once the pipe is full
     let stderr = child.stderr.take();
@@ -78,19 +246,29 @@ fn fetch(video_id: &str, partial: &Path, on_event: impl FnMut(Event)) -> io::Res
     });
     let mut output = YtDlpOutput::new(partial, on_event);
     if let Some(stdout) = child.stdout.take() {
-        for line in BufReader::new(stdout).split(b'\n') {
-            output.read(&String::from_utf8_lossy(&line?));
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            output.read(&String::from_utf8_lossy(&line));
         }
     }
 
+    // before waiting, because afterwards the system may give the same id to another process
+    RUNNING.lock().unwrap().retain(|running| *running != group);
+    cancel.0.0.lock().unwrap().running = None;
     let status = child.wait()?;
     let errors = errors.join().unwrap_or_default();
-    if !status.success() {
-        return Err(io::Error::other(errors));
+    if cancel.is_cancelled() {
+        return Err(Failure::CANCELLED);
     }
-    output
-        .fetched()
-        .ok_or_else(|| io::Error::other(format!("yt-dlp did not report a file: {errors}")))
+    if status.success() {
+        if let Some(refused) = output.refused.take() {
+            return Err(refused);
+        }
+        if let Some(fetched) = output.fetched() {
+            return Ok(fetched);
+        }
+    }
+    eprintln!("{video_id}: yt-dlp ended with {status}: {errors}");
+    Err(Failure::from_output(&errors))
 }
 
 /// Follows what yt-dlp prints while it runs.
@@ -103,6 +281,7 @@ struct YtDlpOutput<'a, F> {
     percent: Option<u8>,
     resolution: Option<u32>,
     file: Option<PathBuf>,
+    refused: Option<Failure>,
 }
 
 impl<'a, F: FnMut(Event)> YtDlpOutput<'a, F> {
@@ -115,6 +294,7 @@ impl<'a, F: FnMut(Event)> YtDlpOutput<'a, F> {
             percent: None,
             resolution: None,
             file: None,
+            refused: None,
         }
     }
 
@@ -123,6 +303,7 @@ impl<'a, F: FnMut(Event)> YtDlpOutput<'a, F> {
             return;
         };
         match kind {
+            "access" => self.refused = refusal(value),
             "title" => (self.on_event)(Event::Title(value.to_owned())),
             "size" => self.size = value.parse().unwrap_or(0.0),
             "progress" => {
@@ -157,6 +338,18 @@ impl<'a, F: FnMut(Event)> YtDlpOutput<'a, F> {
 
     fn fetched(self) -> Option<Fetched> {
         Some(Fetched { file: self.file?, resolution: self.resolution? })
+    }
+}
+
+/// Why the match filters skip a video, from its live status and age limit.
+fn refusal(printed: &str) -> Option<Failure> {
+    let (live_status, age_limit) = printed.split_once(' ')?;
+    if live_status == "is_live" {
+        Some(Failure::LIVE)
+    } else if age_limit.parse().is_ok_and(|age: u32| age >= 18) {
+        Some(Failure::AGE_RESTRICTED)
+    } else {
+        None
     }
 }
 
@@ -209,5 +402,79 @@ fn publish(fetched: &Fetched, folder: &Path) -> io::Result<PathBuf> {
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => number += 1,
             Err(e) => return Err(e),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AT_ONCE: [Duration; 3] = [Duration::ZERO; 3];
+    const OFFLINE: Failure = Failure::temporary("No internet connection");
+
+    #[test]
+    fn a_temporary_failure_is_retried() {
+        let mut attempts = 0;
+        let result = with_retries(&AT_ONCE, &Cancel::default(), || {
+            attempts += 1;
+            if attempts < 3 { Err(OFFLINE) } else { Ok("file") }
+        });
+        assert_eq!(result, Ok("file"));
+        assert_eq!(attempts, 3);
+    }
+
+    #[test]
+    fn retrying_ends_after_a_few_times() {
+        let mut attempts = 0;
+        let result: Result<(), _> = with_retries(&AT_ONCE, &Cancel::default(), || {
+            attempts += 1;
+            Err(OFFLINE)
+        });
+        assert_eq!(result, Err(OFFLINE));
+        assert_eq!(attempts, 4);
+    }
+
+    #[test]
+    fn a_private_video_is_not_retried() {
+        let mut attempts = 0;
+        let result: Result<(), _> = with_retries(&AT_ONCE, &Cancel::default(), || {
+            attempts += 1;
+            Err(Failure::permanent("This video is private"))
+        });
+        assert_eq!(result, Err(Failure::permanent("This video is private")));
+        assert_eq!(attempts, 1);
+    }
+
+    #[test]
+    fn cancelling_ends_the_wait_for_a_retry() {
+        let cancel = Cancel::default();
+        let canceller = cancel.clone();
+        let started = std::time::Instant::now();
+        let result: Result<(), _> = with_retries(&[Duration::from_secs(60)], &cancel, || {
+            let canceller = canceller.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                canceller.cancel();
+            });
+            Err(OFFLINE)
+        });
+        assert_eq!(result, Err(Failure::CANCELLED));
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    // the outputs are shortened copies of what yt-dlp 2026.12.12 printed
+    #[test]
+    fn being_offline_is_recognised() {
+        let output = "WARNING: [youtube] Giving up after 3 retries\n\
+            ERROR: [youtube] jNQXAC9IVRw: Unable to download API page: HTTPSConnection(host='www.youtube.com', \
+            port=443): Failed to resolve 'www.youtube.com' ([Errno -3] Temporary failure in name resolution)";
+        assert_eq!(Failure::from_output(output), OFFLINE);
+    }
+
+    #[test]
+    fn a_warning_is_not_taken_for_the_reason() {
+        let output = "WARNING: [youtube] x: This video is age-restricted; some formats may be missing\n\
+            ERROR: unable to download video data: HTTP Error 403: Forbidden";
+        assert_eq!(Failure::from_output(output), Failure::temporary("Something went wrong"));
     }
 }

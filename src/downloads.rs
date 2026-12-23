@@ -5,7 +5,7 @@ use std::fs;
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::Event;
+use crate::engine::{Cancel, Event};
 
 pub type Id = u64;
 
@@ -13,7 +13,7 @@ pub enum State {
     Queued,
     Active { percent: u8 },
     Completed { file: PathBuf },
-    Failed,
+    Failed { reason: String },
 }
 
 pub struct Download {
@@ -22,17 +22,20 @@ pub struct Download {
     pub title: Option<String>,
     pub thumbnail: Option<image::Handle>,
     pub state: State,
+    pub cancel: Cancel,
 }
 
-/// A completed Download as it is stored on disk.
+/// A Download as it is stored on disk. Without a file or reason it is unfinished.
 #[derive(Serialize, Deserialize)]
 struct Record {
     video_id: String,
     title: Option<String>,
-    file: PathBuf,
+    file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
 }
 
-/// Every Download in the list. Completed ones are kept on disk until removed.
+/// Every Download in the list, kept on disk until removed or cancelled.
 pub struct Downloads {
     data: PathBuf,
     // oldest first
@@ -48,12 +51,16 @@ impl Downloads {
         });
         let mut downloads = Self { data, list: Vec::new(), next_id: 0 };
         for record in records {
-            let id = downloads.add(record.video_id);
+            let id = downloads.push(record.video_id);
             let thumbnail = downloads.stored_thumbnail(id);
             if let Some(download) = downloads.get_mut(id) {
                 download.title = record.title;
                 download.thumbnail = thumbnail;
-                download.state = State::Completed { file: record.file };
+                download.state = match (record.file, record.reason) {
+                    (Some(file), _) => State::Completed { file },
+                    (None, Some(reason)) => State::Failed { reason },
+                    (None, None) => State::Queued,
+                };
             }
         }
         downloads
@@ -61,10 +68,41 @@ impl Downloads {
 
     /// Adds a queued Download.
     pub fn add(&mut self, video_id: String) -> Id {
+        let id = self.push(video_id);
+        self.save();
+        id
+    }
+
+    fn push(&mut self, video_id: String) -> Id {
         let id = self.next_id;
         self.next_id += 1;
-        self.list.push(Download { id, video_id, title: None, thumbnail: None, state: State::Queued });
+        self.list.push(Download {
+            id,
+            video_id,
+            title: None,
+            thumbnail: None,
+            state: State::Queued,
+            cancel: Cancel::default(),
+        });
         id
+    }
+
+    /// Puts a failed Download at the end of the queue.
+    pub fn retry(&mut self, id: Id) {
+        if let Some(index) = self.list.iter().position(|d| d.id == id) {
+            let mut download = self.list.remove(index);
+            download.state = State::Queued;
+            self.list.push(download);
+            self.save();
+        }
+    }
+
+    /// Stops an unfinished Download and takes it off the list. The engine removes its partial file.
+    pub fn cancel(&mut self, id: Id) {
+        if let Some(download) = self.get(id) {
+            download.cancel.cancel();
+            self.remove(id);
+        }
     }
 
     pub fn get(&self, id: Id) -> Option<&Download> {
@@ -91,16 +129,19 @@ impl Downloads {
         };
         match event {
             Event::Started => download.state = State::Active { percent: 0 },
-            Event::Title(title) => download.title = Some(title),
+            Event::Title(title) => {
+                download.title = Some(title);
+                self.save();
+            }
             Event::Thumbnail(png) => self.set_thumbnail(id, &png),
             Event::Progress(percent) => download.state = State::Active { percent },
         }
     }
 
-    pub fn fail(&mut self, id: Id, reason: &str) {
+    pub fn fail(&mut self, id: Id, reason: String) {
         if let Some(download) = self.get_mut(id) {
-            eprintln!("{}: {reason}", download.video_id);
-            download.state = State::Failed;
+            download.state = State::Failed { reason };
+            self.save();
         }
     }
 
@@ -152,13 +193,13 @@ impl Downloads {
         let records: Vec<_> = self
             .list
             .iter()
-            .filter_map(|d| match &d.state {
-                State::Completed { file } => Some(Record {
-                    video_id: d.video_id.clone(),
-                    title: d.title.clone(),
-                    file: file.clone(),
-                }),
-                _ => None,
+            .map(|d| {
+                let (file, reason) = match &d.state {
+                    State::Completed { file } => (Some(file.clone()), None),
+                    State::Failed { reason } => (None, Some(reason.clone())),
+                    State::Queued | State::Active { .. } => (None, None),
+                };
+                Record { video_id: d.video_id.clone(), title: d.title.clone(), file, reason }
             })
             .collect();
         let saved = serde_json::to_vec_pretty(&records)

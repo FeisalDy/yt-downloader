@@ -3,10 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use yt_downloader::engine::{self, Event};
+use yt_downloader::engine::{self, Cancel, Event};
 
-fn download(video_id: &str, folder: &Path) -> std::io::Result<PathBuf> {
-    engine::download(video_id, folder, |_| {})
+fn download(video_id: &str, folder: &Path) -> Result<PathBuf, String> {
+    engine::download(video_id, folder, &Cancel::default(), |_| {})
 }
 
 fn empty_folder(name: &str) -> PathBuf {
@@ -78,7 +78,78 @@ fn a_failed_download_leaves_nothing_behind() {
     let folder = empty_folder("failed");
     let error = download("AAAAAAAAAAA", &folder).unwrap_err();
 
-    assert!(error.to_string().contains("unavailable"), "{error}");
+    assert_eq!(error, "This video is unavailable");
+    assert!(names_in(&folder).is_empty());
+}
+
+fn fails_with(video_id: &str, reason: &str) {
+    let folder = empty_folder(video_id);
+    assert_eq!(download(video_id, &folder).unwrap_err(), reason);
+    assert!(names_in(&folder).is_empty());
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn a_private_video_fails_with_its_reason() {
+    fails_with("yZIXLfi8CZQ", "This video is private");
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn a_members_only_video_fails_with_its_reason() {
+    fails_with("W5JifBbP7D4", "This video is for channel members only");
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn an_age_restricted_video_fails_with_its_reason() {
+    fails_with("Tq92D6wQ1mg", "This video is age-restricted");
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn an_age_restricted_video_that_youtube_hands_out_anyway_fails_too() {
+    fails_with("HtVdAasjOgU", "This video is age-restricted");
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn a_live_video_fails_with_its_reason() {
+    // NBC News NOW, live around the clock
+    fails_with("wlAikcwiWX4", "Live and upcoming videos cannot be downloaded");
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn cancelling_an_active_download_removes_its_partial_file() {
+    let folder = empty_folder("cancel");
+    let cancel = Cancel::default();
+    let mut partial_existed = false;
+    let result = engine::download("n5cW4FpGvhI", &folder, &cancel, |event| {
+        if let Event::Progress(percent) = event {
+            assert!(percent < 100, "cancelled too late");
+            partial_existed = folder.join(".partial/n5cW4FpGvhI").exists();
+            cancel.cancel();
+        }
+    });
+
+    assert_eq!(result.unwrap_err(), "Cancelled");
+    assert!(partial_existed);
+    assert!(names_in(&folder).is_empty());
+}
+
+#[test]
+fn cancelling_a_queued_download_removes_what_an_earlier_run_left() {
+    let folder = empty_folder("cancel-queued");
+    let partial = folder.join(".partial/AAAAAAAAAAA");
+    fs::create_dir_all(&partial).unwrap();
+    fs::write(partial.join("video.mp4.part"), "half").unwrap();
+    let cancel = Cancel::default();
+    cancel.cancel();
+
+    let result = engine::download("AAAAAAAAAAA", &folder, &cancel, |event| panic!("{event:?}"));
+
+    assert_eq!(result.unwrap_err(), "Cancelled");
     assert!(names_in(&folder).is_empty());
 }
 
@@ -87,7 +158,7 @@ fn a_failed_download_leaves_nothing_behind() {
 fn title_thumbnail_and_progress_are_reported_while_downloading() {
     let folder = empty_folder("events");
     let mut events = Vec::new();
-    engine::download("jNQXAC9IVRw", &folder, |event| {
+    engine::download("jNQXAC9IVRw", &folder, &Cancel::default(), |event| {
         // Started comes before anything exists
         if event == Event::Started {
             return events.push(event);
