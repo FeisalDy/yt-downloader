@@ -1,13 +1,16 @@
 #!/bin/sh
 # stands in for yt-dlp: "downloads" <id>.mp4 at once
 # ids starting with SLOW never finish, unless an earlier run left a partial file; FLAKY ones fail the first time
+# BRIEF ones take a few seconds; PRIVATE ones always fail, before their title is known
 for url; do :; done
 id=${url#*watch?v=}
+case $id in PRIVATE*) echo "ERROR: [youtube] $id: Private video" >&2; exit 1 ;; esac
 echo "title Video $id"
 echo "size 100"
 echo "progress downloading 50"
 case $id in
   SLOW*) [ -e "$id.part" ] || { echo half > "$id.part"; sleep 1000 & wait; } ;;
+  BRIEF*) sleep 3 ;;
   FLAKY*) [ -e "$id.part" ] || { echo half > "$id.part"; echo "ERROR: Failed to resolve 'www.youtube.com'" >&2; exit 1; } ;;
 esac
 echo video > "$id.mp4"

@@ -15,6 +15,7 @@ use iced::{Center, Element, Fill, Size, Task, window};
 
 use crate::downloads::{Download, Downloads, Id, State};
 use crate::engine::{Cancel, Event};
+use crate::notifications::Notification;
 use crate::watching::Watching;
 
 // a longer sleep would end late, because it does not count the time the computer is suspended
@@ -51,18 +52,20 @@ pub struct App {
     downloads: Downloads,
     watching: Watching,
     queue: Sender<QueuedDownload>,
+    notifier: Sender<Notification>,
     window: Option<window::Id>,
     system_theme: theme::Mode,
 }
 
 impl App {
     /// Starts with the history found in the `data` folder. Downloads are sent to `queue`, unfinished
-    /// ones from the last run first. `tray` is told whether Watching is Paused.
+    /// ones from the last run first. `tray` is told whether Watching is Paused, and `notifier` what to tell the user.
     pub fn load(
         data: PathBuf,
         folder: &Path,
         queue: Sender<QueuedDownload>,
         tray: Sender<bool>,
+        notifier: Sender<Notification>,
     ) -> Self {
         let watching = Watching::load(&data, tray);
         let downloads = Downloads::load(data, folder.to_owned());
@@ -70,6 +73,7 @@ impl App {
             downloads,
             watching,
             queue,
+            notifier,
             window: None,
             system_theme: theme::Mode::None,
         };
@@ -95,7 +99,7 @@ impl App {
             cancel: download.cancel.clone(),
         };
         if self.queue.send(queued).is_err() {
-            self.downloads.fail(id, "The engine has stopped".into());
+            self.fail(id, "The engine has stopped".into());
         }
     }
 
@@ -119,12 +123,30 @@ impl App {
             Message::PauseUntilResumed => self.watching.pause_until_resumed(),
             Message::PauseEnded(end) => self.watching.end_pause(end),
             Message::Resume => self.watching.resume(),
-            Message::Engine(id, event) => self.downloads.update(id, event),
-            Message::Finished(id, Ok(file)) => self.downloads.complete(id, file),
-            Message::Finished(id, Err(reason)) => self.downloads.fail(id, reason),
-            Message::Cancel(id) => self.downloads.cancel(id),
+            Message::Engine(id, event) => {
+                let has_title = matches!(event, Event::Title(_));
+                self.downloads.update(id, event);
+                if has_title && self.downloads.announce(id) {
+                    let pause = Message::PauseFor(Duration::from_secs(60 * 60));
+                    let buttons = vec![("Cancel", Message::Cancel(id)), ("Pause 1 hour", pause)];
+                    self.notify(id, "Download started", buttons);
+                }
+            }
+            Message::Finished(id, Ok(file)) => {
+                self.downloads.complete(id, file);
+                self.notify(id, "Download finished", vec![("Open folder", Message::OpenFolder(id))]);
+            }
+            Message::Finished(id, Err(reason)) => self.fail(id, reason),
+            Message::Cancel(id) => {
+                self.downloads.cancel(id);
+                // it may have ended just before, and then its notification still counts
+                if self.downloads.get(id).is_none() {
+                    self.close_notification(id);
+                }
+            }
             Message::Retry(id) => {
                 self.downloads.retry(id);
+                self.close_notification(id);
                 self.enqueue(id);
             }
             Message::OpenFile(id) => {
@@ -137,9 +159,31 @@ impl App {
                     open(folder);
                 }
             }
-            Message::Remove(id) => self.downloads.remove(id),
+            Message::Remove(id) => {
+                self.downloads.remove(id);
+                self.close_notification(id);
+            }
         }
         Task::none()
+    }
+
+    fn fail(&mut self, id: Id, reason: String) {
+        let text = format!("Download failed: {reason}");
+        self.downloads.fail(id, reason);
+        self.notify(id, &text, Vec::new());
+    }
+
+    fn close_notification(&self, id: Id) {
+        // fails only if notifications cannot be shown at all
+        let _ = self.notifier.send(Notification::Close(id));
+    }
+
+    fn notify(&self, id: Id, text: &str, buttons: Vec<(&'static str, Message)>) {
+        if let Some(download) = self.downloads.get(id) {
+            let title = download.name();
+            // fails only if notifications cannot be shown at all
+            let _ = self.notifier.send(Notification::Show { id, title, text: text.into(), buttons });
+        }
     }
 
     /// Wayland does not let an app raise its own window, but a new window does appear on top.
@@ -209,10 +253,6 @@ fn view_download(download: &Download) -> Element<'_, Message> {
         Some(handle) => image(handle).width(120).height(68).into(),
         None => space().width(120).height(68).into(),
     };
-    let title = match &download.title {
-        Some(title) => title.clone(),
-        None => format!("youtu.be/{}", download.video_id),
-    };
     let action = |label, message| button(text(label).size(14)).style(button::secondary).on_press(message);
     let remove = action("Remove from list", Message::Remove(id));
     let cancel = action("Cancel", Message::Cancel(id));
@@ -242,7 +282,7 @@ fn view_download(download: &Download) -> Element<'_, Message> {
         .align_y(Center)
         .into(),
     };
-    let title = container(text(title).wrapping(text::Wrapping::None)).width(Fill).clip(true);
+    let title = container(text(download.name()).wrapping(text::Wrapping::None)).width(Fill).clip(true);
     row![thumbnail, column![title, details].spacing(8).width(Fill)]
         .spacing(16)
         .align_y(Center)
