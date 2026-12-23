@@ -56,6 +56,10 @@ impl Settings {
         self.choices.folder.as_deref().unwrap_or(&self.default_folder)
     }
 
+    pub fn default_folder(&self) -> &Path {
+        &self.default_folder
+    }
+
     pub fn quality(&self) -> Quality {
         self.choices.quality
     }
@@ -74,6 +78,10 @@ impl Settings {
 
     /// Fails, and keeps the current folder, if files cannot be saved in the new one.
     pub fn set_folder(&mut self, folder: PathBuf) -> io::Result<()> {
+        // JSON cannot hold such a name, so nothing could be saved any more
+        if folder.to_str().is_none() {
+            return Err(io::Error::new(io::ErrorKind::InvalidFilename, "the name is not valid UTF-8"));
+        }
         check_writable(&folder)?;
         self.change(|choices| choices.folder = Some(folder));
         Ok(())

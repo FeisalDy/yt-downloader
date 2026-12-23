@@ -62,6 +62,9 @@ pub enum Event {
 /// Process groups of every running yt-dlp.
 static RUNNING: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
 
+/// Held so that one Download does not remove the shared folder while another creates its own in it.
+static CHANGING_PARTIALS: Mutex<()> = Mutex::new(());
+
 /// Stops all engine processes because the app is quitting. Partial files stay for the next start.
 pub fn stop_for_quit() {
     let running = RUNNING.lock().unwrap();
@@ -212,7 +215,7 @@ pub fn download(
 
     let result = with_retries(&RETRY_DELAYS, cancel, || {
         on_event(Event::Started);
-        fs::create_dir_all(&partial)?;
+        create_partial(&partial)?;
         let fetched = fetch(video_id, &partial, quality, cancel, &mut on_event)?;
         Ok(publish(&fetched, folder)?)
     });
@@ -233,9 +236,19 @@ fn partials(folder: &Path) -> PathBuf {
     folder.join(".partial")
 }
 
+pub fn has_partial(folder: &Path, video_id: &str) -> bool {
+    partials(folder).join(video_id).exists()
+}
+
+fn create_partial(partial: &Path) -> io::Result<()> {
+    let _changing = CHANGING_PARTIALS.lock().unwrap();
+    fs::create_dir_all(partial)
+}
+
 pub fn remove_partial(folder: &Path, video_id: &str) {
     let partials = partials(folder);
     let _ = fs::remove_dir_all(partials.join(video_id));
+    let _changing = CHANGING_PARTIALS.lock().unwrap();
     // fails while other Downloads have partial files
     let _ = fs::remove_dir(partials);
 }
@@ -538,6 +551,23 @@ mod tests {
         assert!(!keeps_partial::<()>(&Err(Failure::temporary("Something went wrong"))));
         assert!(!keeps_partial::<()>(&Err(Failure::CANCELLED)));
         assert!(!keeps_partial(&Ok(())));
+    }
+
+    #[test]
+    fn a_download_can_start_while_another_ends() {
+        let folder = std::env::temp_dir().join(format!("yt-downloader-partials-{}", std::process::id()));
+        thread::scope(|scope| {
+            for video_id in ["AAAAAAAAAAA", "BBBBBBBBBBB"] {
+                let folder = &folder;
+                scope.spawn(move || {
+                    for _ in 0..2000 {
+                        create_partial(&partials(folder).join(video_id)).unwrap();
+                        remove_partial(folder, video_id);
+                    }
+                });
+            }
+        });
+        fs::remove_dir(folder).unwrap();
     }
 
     // the outputs are shortened copies of what yt-dlp 2026.12.12 printed

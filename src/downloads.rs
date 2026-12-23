@@ -20,8 +20,8 @@ pub enum State {
 pub struct Download {
     pub id: Id,
     pub video_id: String,
-    /// Where its partial file is, if it has one.
-    folder: PathBuf,
+    /// Where it is saved, with its partial file.
+    pub folder: PathBuf,
     pub title: Option<String>,
     pub thumbnail: Option<image::Handle>,
     pub state: State,
@@ -65,12 +65,13 @@ pub struct Downloads {
 }
 
 impl Downloads {
-    /// Reads the list from `data`. `folder` is where videos are saved now.
-    pub fn load(data: PathBuf, folder: &Path) -> Self {
+    /// Reads the list from `data`. `folder` is where videos are saved now, and
+    /// `default_folder` where they were before the user could choose.
+    pub fn load(data: PathBuf, folder: &Path, default_folder: &Path) -> Self {
         let records: Vec<Record> = storage::read(&data.join("history.json"));
         let mut downloads = Self { data, list: Vec::new(), next_id: 0 };
         for record in records {
-            let id = downloads.push(record.video_id, record.folder.unwrap_or_else(|| folder.to_owned()));
+            let id = downloads.push(record.video_id, record.folder.unwrap_or_else(|| default_folder.to_owned()));
             let thumbnail = downloads.stored_thumbnail(id);
             if let Some(download) = downloads.get_mut(id) {
                 download.title = record.title;
@@ -116,12 +117,13 @@ impl Downloads {
         id
     }
 
-    /// Has to be called when a Download starts. A partial file in another folder is given up.
-    pub fn save_in(&mut self, id: Id, folder: &Path) {
+    /// Has to be called when a Download starts. It goes to `folder`, unless it continues from a partial
+    /// file in the folder it had before.
+    pub fn move_to(&mut self, id: Id, folder: &Path) {
         if let Some(download) = self.get_mut(id)
             && download.folder != folder
+            && !engine::has_partial(&download.folder, &download.video_id)
         {
-            engine::remove_partial(&download.folder, &download.video_id);
             download.folder = folder.to_owned();
             self.save();
         }

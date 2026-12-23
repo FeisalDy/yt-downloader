@@ -1,5 +1,7 @@
 //! Clicks through the window without a display. Run by tests/run.sh, which puts a stand-in xdg-open on PATH.
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
@@ -711,21 +713,58 @@ fn a_folder_that_cannot_be_written_to_is_refused_with_a_message() {
 }
 
 #[test]
-fn a_retry_moves_to_the_new_folder_without_leaving_a_partial_file() {
+fn a_download_with_a_partial_file_continues_in_its_old_folder() {
+    let data = empty_folder("folder-partial");
+    let new = data.join("elsewhere");
+    fs::create_dir_all(&new).unwrap();
+    let mut running = start(&data);
+    running.allow_five_at_once();
+    running.copy("AAAAAAAAAAA");
+    let failed = running.copy("BBBBBBBBBBB");
+    let partials = [leave_partial(&data, "AAAAAAAAAAA"), leave_partial(&data, "BBBBBBBBBBB")];
+    running.send(Message::Finished(failed.id, Err("No internet connection".into())));
+    running.send(Message::FolderChosen(Ok(Some(new.clone()))));
+
+    let mut running = start(&data);
+    assert_eq!(running.started.try_recv().unwrap().folder, data.join("videos"));
+    running.click("Retry");
+    assert_eq!(running.started.try_recv().unwrap().folder, data.join("videos"));
+    assert!(partials.iter().all(|partial| partial.exists()));
+}
+
+#[test]
+fn a_retry_without_a_partial_file_uses_the_new_folder() {
     let data = empty_folder("folder-retry");
     let new = data.join("elsewhere");
     fs::create_dir_all(&new).unwrap();
     let mut running = start(&data);
     let download = running.copy("AAAAAAAAAAA");
-    let partial = leave_partial(&data, "AAAAAAAAAAA");
-    running.send(Message::Finished(download.id, Err("No internet connection".into())));
+    running.send(Message::Finished(download.id, Err("The disk is full".into())));
     running.send(Message::FolderChosen(Ok(Some(new.clone()))));
 
-    // the old folder is still known after a restart
-    let mut running = start(&data);
-    assert!(partial.exists());
     running.click("Retry");
     assert_eq!(running.started.try_recv().unwrap().folder, new);
+}
+
+#[test]
+fn a_folder_whose_name_cannot_be_stored_is_refused() {
+    let data = empty_folder("folder-name");
+    let folder = data.join(OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir_all(&folder).unwrap();
+    let mut running = start(&data);
+    running.send(Message::FolderChosen(Ok(Some(folder))));
+    assert_eq!(running.copy("AAAAAAAAAAA").folder, data.join("videos"));
+}
+
+#[test]
+fn a_history_from_before_the_settings_belongs_to_the_default_folder() {
+    let data = empty_folder("folder-old-history");
+    let old = r#"[{"video_id": "AAAAAAAAAAA", "title": "Old", "file": null, "reason": "No internet connection"}]"#;
+    fs::write(data.join("history.json"), old).unwrap();
+    fs::write(data.join("settings.json"), format!(r#"{{"folder": {data:?}}}"#)).unwrap();
+    let partial = leave_partial(&data, "AAAAAAAAAAA");
+
+    start(&data).click("Remove from list");
     assert!(!partial.exists());
 }
 

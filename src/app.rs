@@ -95,7 +95,7 @@ impl App {
     ) -> Self {
         let watching = Watching::load(&data, tray);
         let settings = Settings::load(&data, default_folder);
-        let downloads = Downloads::load(data, settings.folder());
+        let downloads = Downloads::load(data, settings.folder(), settings.default_folder());
         let mut app = Self {
             downloads,
             settings,
@@ -119,18 +119,20 @@ impl App {
             let next = self.downloads.in_display_order().find(|d| {
                 matches!(d.state, State::Queued) && self.running.values().all(|running| *running != d.video_id)
             });
-            let Some(download) = next else {
+            let Some(id) = next.map(|d| d.id) else {
+                return;
+            };
+            self.downloads.move_to(id, self.settings.folder());
+            let Some(download) = self.downloads.get(id) else {
                 return;
             };
             let started = StartedDownload {
-                id: download.id,
+                id,
                 video_id: download.video_id.clone(),
-                folder: self.settings.folder().to_owned(),
+                folder: download.folder.clone(),
                 quality: self.settings.quality(),
                 cancel: download.cancel.clone(),
             };
-            let id = started.id;
-            self.downloads.save_in(id, &started.folder);
             self.running.insert(id, started.video_id.clone());
             if self.engine.send(started).is_err() {
                 self.running.remove(&id);
