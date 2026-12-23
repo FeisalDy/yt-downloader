@@ -1,7 +1,8 @@
-use std::collections::HashMap;
-use std::sync::mpsc::Receiver;
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Mutex;
+use std::sync::mpsc::{self, Receiver};
+use std::time::Duration;
+use std::{mem, thread};
 
 use zbus::blocking::{Connection, MessageIterator};
 use zbus::names::OwnedUniqueName;
@@ -27,9 +28,13 @@ pub enum Notification {
 
 const SERVICE: &str = "org.freedesktop.Notifications";
 const PATH: &str = "/org/freedesktop/Notifications";
+const QUIT_TIMEOUT: Duration = Duration::from_secs(1);
+
+static SHOWN: Mutex<BTreeMap<Id, Shown>> = Mutex::new(BTreeMap::new());
 
 /// A notification as the desktop knows it.
 struct Shown {
+    connection: Connection,
     // numbers start over when the desktop's notification service restarts
     service: OwnedUniqueName,
     number: u32,
@@ -48,25 +53,21 @@ pub fn run(
         .member("ActionInvoked")?
         .build();
     let pressed = MessageIterator::for_match_rule(pressed, &connection, None)?;
-    let shown = Arc::new(Mutex::new(HashMap::<Id, Shown>::new()));
 
-    thread::spawn({
-        let shown = shown.clone();
-        move || {
-            for signal in pressed.flatten() {
-                // every app hears about every pressed button
-                if let Some(message) = pressed_button(&signal, &shown.lock().unwrap()) {
-                    send(message);
-                }
+    thread::spawn(move || {
+        for signal in pressed.flatten() {
+            // every app hears about every pressed button
+            if let Some(message) = pressed_button(&signal, &SHOWN.lock().unwrap()) {
+                send(message);
             }
         }
     });
 
     for notification in notifications {
-        let mut shown = shown.lock().unwrap();
+        let mut shown = SHOWN.lock().unwrap();
         match notification {
             Notification::Show { id, title, text, buttons } => {
-                close(&connection, shown.remove(&id));
+                close(shown.remove(&id));
                 match show(&connection, &title, &text, buttons) {
                     Ok(new) => {
                         shown.insert(id, new);
@@ -74,10 +75,26 @@ pub fn run(
                     Err(e) => eprintln!("cannot show a notification: {e}"),
                 }
             }
-            Notification::Close(id) => close(&connection, shown.remove(&id)),
+            Notification::Close(id) => close(shown.remove(&id)),
         }
     }
     Ok(())
+}
+
+/// Closes every notification because the app is quitting, after which their buttons do nothing.
+pub fn close_for_quit() {
+    let (done, closed) = mpsc::channel();
+    thread::spawn(move || {
+        let mut shown = SHOWN.lock().unwrap();
+        while let Some((_, notification)) = shown.pop_first() {
+            close(Some(notification));
+        }
+        // never unlocked, so that no new one appears
+        mem::forget(shown);
+        let _ = done.send(());
+    });
+    // a desktop that does not answer must not keep the app from quitting
+    let _ = closed.recv_timeout(QUIT_TIMEOUT);
 }
 
 fn show(
@@ -99,17 +116,28 @@ fn show(
     )?;
     let service = reply.header().sender().ok_or(zbus::Error::MissingField)?.to_owned().into();
     let buttons = buttons.into_iter().map(|(_, message)| message).collect();
-    Ok(Shown { service, number: reply.body().deserialize()?, buttons })
+    Ok(Shown { connection: connection.clone(), service, number: reply.body().deserialize()?, buttons })
 }
 
-fn close(connection: &Connection, shown: Option<Shown>) {
-    if let Some(Shown { service, number, .. }) = shown {
-        // fails if the user or the desktop closed it already
-        let _ = connection.call_method(Some(service), PATH, Some(SERVICE), "CloseNotification", &number);
+fn close(shown: Option<Shown>) {
+    if let Some(shown) = shown
+        && let Err(e) = request_close(&shown)
+    {
+        eprintln!("cannot close a notification: {e}");
     }
 }
 
-fn pressed_button(signal: &zbus::Message, shown: &HashMap<Id, Shown>) -> Option<Message> {
+/// Does not wait for an answer, which is an error if the user or the desktop closed it already.
+fn request_close(shown: &Shown) -> zbus::Result<()> {
+    let request = zbus::Message::method_call(PATH, "CloseNotification")?
+        .destination(&shown.service)?
+        .interface(SERVICE)?
+        .with_flags(message::Flags::NoReplyExpected)?
+        .build(&shown.number)?;
+    shown.connection.send(&request)
+}
+
+fn pressed_button(signal: &zbus::Message, shown: &BTreeMap<Id, Shown>) -> Option<Message> {
     let header = signal.header();
     let service = header.sender()?;
     let (number, button): (u32, String) = signal.body().deserialize().ok()?;

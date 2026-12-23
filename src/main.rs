@@ -100,6 +100,7 @@ fn send(messages: &UnboundedSender<Message>, message: Message) {
 
 fn quit() {
     engine::stop_for_quit();
+    notifications::close_for_quit();
     let _ = kill_current_process_group(Signal::TERM);
     process::exit(0);
 }

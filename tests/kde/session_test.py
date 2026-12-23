@@ -160,14 +160,23 @@ def engine_processes():
     return found
 
 
-def notification(title, text):
-    """The number Plasma gave to a notification of the app, and the ids of its buttons by label."""
+def bus_messages():
     messages = []
     for line in BUS_LOG.read_text().splitlines():
         try:
             messages.append(json.loads(line))
         except json.JSONDecodeError:
             pass  # still being written
+    return messages
+
+
+def closed_by_app(number):
+    return any(m.get("member") == "NotificationClosed" and m["payload"]["data"] == [number, 3] for m in bus_messages())
+
+
+def notification(title, text):
+    """The number Plasma gave to a notification of the app, and the ids of its buttons by label."""
+    messages = bus_messages()
     for call in messages:
         if call.get("member") != "Notify" or call["type"] != "method_call":
             continue
@@ -348,6 +357,12 @@ check("the tray menu offers to pause after the notification paused", offers(*WAT
 
 copy("https://youtu.be/PRIVATEVIDE")
 expect_notification("youtu.be/PRIVATEVIDE", "Download failed: This video is private")
+
+copy("https://youtu.be/SLOWATQUIT1")
+number, _ = expect_notification("Video SLOWATQUIT1", "Download started", "Cancel", "Pause 1 hour")
+click("Quit")
+check("Quit ends the app while a notification is shown", pump(lambda: downloader.poll() is not None))
+check("Quit closes the notification, whose buttons would do nothing", pump(lambda: closed_by_app(number)))
 
 for process in (monitor, downloader, shell, kded):
     process.terminate()
