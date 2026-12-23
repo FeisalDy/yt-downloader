@@ -53,9 +53,7 @@ fn fetch(video_id: &str, partial: &Path, on_event: impl FnMut(Event)) -> io::Res
         .args(["--merge-output-format", "mp4", "--remux-video", "mp4"])
         // leaves room for the resolution and number within the 255 bytes a file name may have
         .args(["--output", "%(title).200B.%(ext)s"])
-        // twice the size shown in the window, for high-resolution screens
-        .args(["--write-thumbnail", "--convert-thumbnails", "png"])
-        .args(["--postprocessor-args", "ThumbnailsConvertor+ffmpeg_o:-vf scale=240:-2"])
+        .arg("--write-thumbnail")
         .args(["--progress", "--newline"])
         .args(["--progress-template", "download:progress %(progress.status)s %(progress.downloaded_bytes|0)s"])
         .args(["--print", "before_dl:title %(title)s"])
@@ -78,7 +76,7 @@ fn fetch(video_id: &str, partial: &Path, on_event: impl FnMut(Event)) -> io::Res
         }
         String::from_utf8_lossy(&bytes).trim().to_owned()
     });
-    let mut output = Output::new(partial, on_event);
+    let mut output = YtDlpOutput::new(partial, on_event);
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).split(b'\n') {
             output.read(&String::from_utf8_lossy(&line?));
@@ -96,7 +94,7 @@ fn fetch(video_id: &str, partial: &Path, on_event: impl FnMut(Event)) -> io::Res
 }
 
 /// Follows what yt-dlp prints while it runs.
-struct Output<'a, F> {
+struct YtDlpOutput<'a, F> {
     partial: &'a Path,
     on_event: F,
     size: f64,
@@ -107,7 +105,7 @@ struct Output<'a, F> {
     file: Option<PathBuf>,
 }
 
-impl<'a, F: FnMut(Event)> Output<'a, F> {
+impl<'a, F: FnMut(Event)> YtDlpOutput<'a, F> {
     fn new(partial: &'a Path, on_event: F) -> Self {
         Self {
             partial,
@@ -162,9 +160,21 @@ impl<'a, F: FnMut(Event)> Output<'a, F> {
     }
 }
 
+/// Shrinks the thumbnail yt-dlp saved. Done here because yt-dlp fails the whole video if this fails.
 fn read_thumbnail(partial: &Path) -> Option<Vec<u8>> {
     let mut files = fs::read_dir(partial).ok()?.flatten().map(|entry| entry.path());
-    fs::read(files.find(|file| file.extension().is_some_and(|e| e == "png"))?).ok()
+    let original = files.find(|file| {
+        file.extension().is_some_and(|e| e == "webp" || e == "jpg" || e == "png")
+    })?;
+    let output = Command::new("ffmpeg")
+        .args(["-v", "error", "-i"])
+        .arg(original)
+        // twice the size shown in the window, for high-resolution screens
+        .args(["-vf", "scale=240:-2", "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "-"])
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    output.status.success().then_some(output.stdout)
 }
 
 fn parse_resolution(printed: &str) -> Option<u32> {

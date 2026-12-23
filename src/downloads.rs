@@ -5,6 +5,8 @@ use std::fs;
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
 
+use crate::engine::Event;
+
 pub type Id = u64;
 
 pub enum State {
@@ -69,7 +71,7 @@ impl Downloads {
         self.list.iter().find(|d| d.id == id)
     }
 
-    pub fn get_mut(&mut self, id: Id) -> Option<&mut Download> {
+    fn get_mut(&mut self, id: Id) -> Option<&mut Download> {
         self.list.iter_mut().find(|d| d.id == id)
     }
 
@@ -82,7 +84,27 @@ impl Downloads {
             .chain(self.list.iter().rev().filter(move |d| !unfinished(d)))
     }
 
-    pub fn set_thumbnail(&mut self, id: Id, png: &[u8]) {
+    /// Follows what the engine reports about an active Download.
+    pub fn update(&mut self, id: Id, event: Event) {
+        let Some(download) = self.get_mut(id) else {
+            return;
+        };
+        match event {
+            Event::Started => download.state = State::Active { percent: 0 },
+            Event::Title(title) => download.title = Some(title),
+            Event::Thumbnail(png) => self.set_thumbnail(id, &png),
+            Event::Progress(percent) => download.state = State::Active { percent },
+        }
+    }
+
+    pub fn fail(&mut self, id: Id, reason: &str) {
+        if let Some(download) = self.get_mut(id) {
+            eprintln!("{}: {reason}", download.video_id);
+            download.state = State::Failed;
+        }
+    }
+
+    fn set_thumbnail(&mut self, id: Id, png: &[u8]) {
         let Some(path) = self.get(id).map(|d| self.thumbnail_path(&d.video_id)) else {
             return;
         };

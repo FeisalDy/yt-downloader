@@ -5,19 +5,20 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::Duration;
 
+use iced::theme::{Mode, Theme};
 use iced::window;
 use iced_test::simulator;
-use yt_downloader::app::{App, Job, Message};
+use yt_downloader::app::{App, Message, QueuedDownload};
 use yt_downloader::engine::Event;
 
 struct Running {
     app: App,
-    jobs: Receiver<Job>,
+    queued: Receiver<QueuedDownload>,
 }
 
 fn start(data: &Path) -> Running {
-    let (queue, jobs) = mpsc::channel();
-    Running { app: App::load(data.to_owned(), queue), jobs }
+    let (queue, queued) = mpsc::channel();
+    Running { app: App::load(data.to_owned(), queue), queued }
 }
 
 impl Running {
@@ -25,15 +26,15 @@ impl Running {
         let _ = self.app.update(message);
     }
 
-    fn copy(&mut self, video_id: &str) -> Job {
+    fn copy(&mut self, video_id: &str) -> QueuedDownload {
         self.send(Message::VideoLink(video_id.into()));
-        self.jobs.try_recv().unwrap()
+        self.queued.try_recv().unwrap()
     }
 
     fn complete(&mut self, video_id: &str, title: &str, file: &Path) {
-        let job = self.copy(video_id);
-        self.send(Message::Engine(job.id, Event::Title(title.into())));
-        self.send(Message::Finished(job.id, Ok(file.to_owned())));
+        let download = self.copy(video_id);
+        self.send(Message::Engine(download.id, Event::Title(title.into())));
+        self.send(Message::Finished(download.id, Ok(file.to_owned())));
     }
 
     fn shows(&self, text: &str) -> bool {
@@ -72,12 +73,12 @@ fn appears(file: &Path) -> bool {
 #[test]
 fn an_active_download_shows_its_title_and_progress() {
     let mut running = start(&empty_folder("active"));
-    let job = running.copy("AAAAAAAAAAA");
-    assert_eq!(job.video_id, "AAAAAAAAAAA");
+    let download = running.copy("AAAAAAAAAAA");
+    assert_eq!(download.video_id, "AAAAAAAAAAA");
     assert!(running.shows("Queued"));
 
-    running.send(Message::Engine(job.id, Event::Title("Me at the zoo".into())));
-    running.send(Message::Engine(job.id, Event::Progress(42)));
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+    running.send(Message::Engine(download.id, Event::Progress(42)));
 
     assert!(running.shows("Me at the zoo"));
     assert!(running.shows("42%"));
@@ -89,8 +90,8 @@ fn active_downloads_are_above_the_history_with_the_newest_first() {
     let mut running = start(&data);
     running.complete("AAAAAAAAAAA", "Older", &data.join("older.mp4"));
     running.complete("BBBBBBBBBBB", "Newer", &data.join("newer.mp4"));
-    let job = running.copy("CCCCCCCCCCC");
-    running.send(Message::Engine(job.id, Event::Title("Active".into())));
+    let download = running.copy("CCCCCCCCCCC");
+    running.send(Message::Engine(download.id, Event::Title("Active".into())));
 
     assert!(running.top_of("Active") < running.top_of("Newer"));
     assert!(running.top_of("Newer") < running.top_of("Older"));
@@ -130,8 +131,8 @@ fn a_completed_download_opens_its_file_and_folder() {
 #[test]
 fn a_failed_download_can_only_be_removed() {
     let mut running = start(&empty_folder("failed"));
-    let job = running.copy("AAAAAAAAAAA");
-    running.send(Message::Finished(job.id, Err("no internet".into())));
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Finished(download.id, Err("no internet".into())));
 
     assert!(running.shows("Failed"));
     assert!(!running.shows("Open file"));
@@ -149,4 +150,18 @@ fn a_damaged_history_is_kept_aside() {
 
     assert!(start(&data).shows("Video"));
     assert_eq!(fs::read_to_string(data.join("history.json.damaged")).unwrap(), "[{\"video");
+}
+
+#[test]
+fn opening_a_window_keeps_the_system_theme() {
+    let mut running = start(&empty_folder("theme"));
+    let theme = |running: &Running| running.app.theme(window::Id::unique());
+
+    running.send(Message::SystemTheme(Mode::Dark));
+    assert_eq!(theme(&running), Theme::Dark);
+    // what iced reports when a window opens on Wayland
+    running.send(Message::SystemTheme(Mode::None));
+    assert_eq!(theme(&running), Theme::Dark);
+    running.send(Message::SystemTheme(Mode::Light));
+    assert_eq!(theme(&running), Theme::Light);
 }

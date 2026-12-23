@@ -7,6 +7,7 @@ use std::thread;
 use iced::widget::{
     button, center, column, container, image, progress_bar, row, scrollable, space, text,
 };
+use iced::theme::{self, Theme};
 use iced::{Center, Element, Fill, Size, Task, window};
 
 use crate::downloads::{Download, Downloads, Id, State};
@@ -14,7 +15,7 @@ use crate::engine::Event;
 
 /// A Download handed to the engine.
 #[derive(Debug)]
-pub struct Job {
+pub struct QueuedDownload {
     pub id: Id,
     pub video_id: String,
 }
@@ -22,6 +23,7 @@ pub struct Job {
 #[derive(Debug, Clone)]
 pub enum Message {
     ShowWindow,
+    SystemTheme(theme::Mode),
     VideoLink(String),
     Engine(Id, Event),
     Finished(Id, Result<PathBuf, String>),
@@ -32,38 +34,32 @@ pub enum Message {
 
 pub struct App {
     downloads: Downloads,
-    queue: Sender<Job>,
+    queue: Sender<QueuedDownload>,
     window: Option<window::Id>,
+    system_theme: theme::Mode,
 }
 
 impl App {
     /// Starts with the history found in the `data` folder. New Downloads are sent to `queue`.
-    pub fn load(data: PathBuf, queue: Sender<Job>) -> Self {
-        Self { downloads: Downloads::load(data), queue, window: None }
+    pub fn load(data: PathBuf, queue: Sender<QueuedDownload>) -> Self {
+        Self { downloads: Downloads::load(data), queue, window: None, system_theme: theme::Mode::None }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ShowWindow => return self.show_window(),
+            // iced also reports "none" whenever a window opens on Wayland, whatever the system uses
+            Message::SystemTheme(theme::Mode::None) => {}
+            Message::SystemTheme(mode) => self.system_theme = mode,
             Message::VideoLink(video_id) => {
                 let id = self.downloads.add(video_id.clone());
-                if self.queue.send(Job { id, video_id }).is_err() {
-                    self.fail(id, "the engine has stopped");
+                if self.queue.send(QueuedDownload { id, video_id }).is_err() {
+                    self.downloads.fail(id, "the engine has stopped");
                 }
             }
-            Message::Engine(id, Event::Thumbnail(png)) => self.downloads.set_thumbnail(id, &png),
-            Message::Engine(id, event) => {
-                if let Some(download) = self.downloads.get_mut(id) {
-                    match event {
-                        Event::Started => download.state = State::Active { percent: 0 },
-                        Event::Title(title) => download.title = Some(title),
-                        Event::Progress(percent) => download.state = State::Active { percent },
-                        Event::Thumbnail(_) => {}
-                    }
-                }
-            }
+            Message::Engine(id, event) => self.downloads.update(id, event),
             Message::Finished(id, Ok(file)) => self.downloads.complete(id, file),
-            Message::Finished(id, Err(e)) => self.fail(id, &e),
+            Message::Finished(id, Err(e)) => self.downloads.fail(id, &e),
             Message::OpenFile(id) => {
                 if let Some(file) = self.file(id) {
                     open(file);
@@ -95,17 +91,17 @@ impl App {
         Task::batch([opened.discard(), previous])
     }
 
-    fn fail(&mut self, id: Id, reason: &str) {
-        if let Some(download) = self.downloads.get_mut(id) {
-            eprintln!("{}: {reason}", download.video_id);
-            download.state = State::Failed;
-        }
-    }
-
     fn file(&self, id: Id) -> Option<&Path> {
         match &self.downloads.get(id)?.state {
             State::Completed { file } => Some(file),
             _ => None,
+        }
+    }
+
+    pub fn theme(&self, _window: window::Id) -> Theme {
+        match self.system_theme {
+            theme::Mode::Dark => Theme::Dark,
+            theme::Mode::Light | theme::Mode::None => Theme::Light,
         }
     }
 

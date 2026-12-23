@@ -3,10 +3,10 @@ use std::error::Error;
 use std::sync::mpsc;
 use std::{process, thread};
 
-use iced::Task;
+use iced::{Task, system};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use rustix::process::{Signal, kill_current_process_group, setpgid};
-use yt_downloader::app::{App, Job, Message};
+use yt_downloader::app::{App, Message, QueuedDownload};
 use yt_downloader::clipboard::Clipboard;
 use yt_downloader::instance::Instance;
 use yt_downloader::{engine, link, tray};
@@ -33,7 +33,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     let data = dirs::data_dir().ok_or("cannot find the data folder")?.join("yt-downloader");
     let clipboard = Clipboard::connect()?;
     let (messages, inbox) = unbounded();
-    let (queue, jobs) = mpsc::channel::<Job>();
+    let (queue, queued) = mpsc::channel::<QueuedDownload>();
 
     let show_window = {
         let messages = messages.clone();
@@ -47,7 +47,7 @@ fn run() -> Result<(), Box<dyn Error>> {
     thread::spawn({
         let messages = messages.clone();
         move || {
-            for Job { id, video_id } in jobs {
+            for QueuedDownload { id, video_id } in queued {
                 let result = engine::download(&video_id, &folder, |event| {
                     send(&messages, Message::Engine(id, event));
                 });
@@ -63,9 +63,12 @@ fn run() -> Result<(), Box<dyn Error>> {
     });
 
     // iced asks for a function it could call again, but calls it once
-    let start = Cell::new(Some((App::load(data, queue), Task::stream(inbox))));
+    let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
+    let start = Cell::new(Some((App::load(data, queue), tasks)));
     iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
         .title("YT Downloader")
+        .theme(App::theme)
+        .subscription(|_| system::theme_changes().map(Message::SystemTheme))
         .run()?;
     Ok(())
 }
