@@ -1,0 +1,20 @@
+# build output
+target/
+
+# secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pfx
+
+# local only
+.claude/settings.local.json
+_archive/
+
+# os and editor files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

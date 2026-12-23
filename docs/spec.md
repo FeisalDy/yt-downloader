@@ -1,0 +1,115 @@
+# YT Downloader v1 spec
+
+A personal desktop app that sits in the tray and downloads any YouTube video whose link the user copies. Terms follow `GLOSSARY.md`.
+
+## Platforms
+
+| Platform | v1 status |
+|---|---|
+| KDE Wayland | Primary, built and tested first |
+| Windows | Target, but untested until we know what Smart App Control blocks |
+| X11 | Expected to work |
+| GNOME Wayland | Limited: the clipboard is checked only when the window is opened |
+
+## Behaviour
+
+### Watching
+
+- A Video Link is `youtube.com/watch`, `youtu.be` or `/shorts/`, copied on its own. With `&list=`, only that video is downloaded.
+- Playlist links, channel links and links inside longer text are ignored.
+- Only new copies count. Links copied before the app started or while Paused are ignored. Exception: on GNOME Wayland, opening the window checks the current clipboard.
+- Pause from the tray menu: 15 minutes, 1 hour, or until resumed. "Until resumed" survives a restart.
+
+### Downloads
+
+- A Video Link starts a Download immediately, without confirmation. Downloads beyond the "Downloads at once" limit are queued.
+- Quitting keeps queued and active Downloads; they resume on the next start.
+- Cancelling removes the partial file.
+- After a few automatic retries, a Download fails with a plain reason such as "private video" or "no internet".
+- Public videos only. Private, members-only, age-restricted and live videos fail with a clear reason.
+
+### Duplicates
+
+| Copied again | Result |
+|---|---|
+| Same format, same quality setting, file exists or Download unfinished | Skipped, with an "already downloaded" or "already in the list" notification |
+| Same format, different quality setting | Notification asks whether to download again; ignoring it does nothing |
+| Other format | Downloaded |
+| Completed, but file deleted | Downloaded |
+
+### Files
+
+- Everything goes into one folder.
+- Video: `Title [1080p].mp4`, using the resolution actually downloaded. Audio: `Title.m4a`.
+- " (2)" is added when a different video already has that name. Files at other qualities are kept.
+- Up to 1080p, H.264 is preferred for compatibility. "Best" takes the highest resolution in any codec that fits in MP4.
+
+### Audio details
+
+- Title and cover art (the thumbnail) are always set.
+- Artist, album and track are set only when YouTube provides them. The channel name is never used as a substitute.
+
+### Notifications
+
+| Event | Buttons | Can be silenced |
+|---|---|---|
+| Download started | Cancel, Pause 1 hour | No |
+| Finished | Open folder | Yes |
+| Failed | None (Retry is in the list) | No |
+| Different quality | Download again | No |
+
+"Pause 1 hour" stops Watching; the current Download continues.
+
+### Window
+
+- Watching switch at the top, then two sections: Downloads and Settings.
+- Downloads lists active items above history. Rows show thumbnail, title and progress, with cancel, open file, open folder, retry and remove from list as applicable.
+- Removing a row never deletes the file. History stays until removed.
+- Closing the window keeps the app running in the tray by default. Opening the app again shows the existing window.
+- English only; follows the system light or dark theme.
+
+### Tray menu
+
+Open, Pause (three options) or Resume, Quit.
+
+### Settings
+
+| Setting | Default | Options |
+|---|---|---|
+| Download folder | `Downloads/YT Downloader` | Any folder |
+| Format | Video (MP4) | Audio only (M4A) |
+| Maximum quality | 1080p | 720p, best |
+| Downloads at once | 1 | 1 to 5 |
+| Close button | Keep running | Quit |
+| Start with computer | Off | On |
+| Notify when finished | On | Off |
+
+## Technical decisions
+
+- **UI:** Iced, pinned version, software renderer, daemon mode. See `docs/adr/0001-iced-for-the-desktop-ui.md`.
+- **Clipboard on KDE Wayland:** the `ext-data-control-v1` protocol, which reports changes without window focus.
+- **Tray on Linux:** StatusNotifierItem through `ksni`, avoiding GTK. Registration retries, because at login KDE's tray service may not be ready yet.
+- **Engine:** yt-dlp, run only while downloading, with ffmpeg and Deno. All three ship with the app.
+- **yt-dlp updates:** checked daily on the nightly channel. The updatable copy lives in the user's data folder, since the install folder may be read-only. A failed update keeps the working version.
+- **Packaging:** Windows installer and `.deb`, built by GitHub Actions, unsigned. New app versions are installed by hand.
+
+## Build order
+
+Each step must work before the next one starts.
+
+1. **Clipboard proof on KDE Wayland:** a minimal background program with a tray icon that detects a copied Video Link while another app has focus. Done in a headless KWin 6.6.7 sandbox; rerun with `spikes/kde-clipboard/run.sh`.
+2. **Engine:** one link in, a correct MP4 or tagged M4A out.
+3. **Downloads:** queue, resume, cancel, Duplicates, history.
+4. **App:** window, settings, notifications, tray menu, start with computer.
+5. **Packaging:** `.deb`, then the Windows installer.
+6. **Windows test:** find out what Smart App Control blocks, then decide on signing.
+
+## Unverified
+
+- Clipboard detection and the tray icon work in the KDE sandbox, but have not been tried on a real KDE machine or with links copied from a browser.
+- Notification buttons need checking on both KDE and Windows (step 4).
+- Windows Smart App Control has no per-app exception and may block the unsigned app, yt-dlp or ffmpeg (step 6).
+
+## Not in v1
+
+Playlists, channels, subtitles, livestreams, non-public videos, sites other than YouTube, list filters, app self-update, code signing.
