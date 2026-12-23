@@ -97,7 +97,7 @@ Open, Pause (three options) or Resume, Quit.
 
 Each step must work before the next one starts.
 
-1. **Clipboard proof on KDE Wayland:** a minimal background program with a tray icon that detects a copied Video Link while another app has focus. Done in a headless KWin 6.6.7 sandbox; rerun with `spikes/kde-clipboard/run.sh`.
+1. **Clipboard proof on KDE Wayland:** a minimal background program with a tray icon that detects a copied Video Link while another app has focus. Done in a headless KWin 6.6.7 sandbox; rerun with `tests/run.sh kde`.
 2. **Engine:** one link in, a correct MP4 or tagged M4A out.
 3. **Downloads:** queue, resume, cancel, Duplicates, history.
 4. **App:** window, settings, notifications, tray menu, start with computer.

@@ -26,7 +26,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let conn = Connection::connect_to_env()?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)?;
     let input: OrgKdeKwinFakeInput = globals.bind(&queue.handle(), 4..=4, ())?;
-    input.authenticate("clipboard spike".into(), "press Ctrl+C".into());
+    input.authenticate("yt-downloader test".into(), "press Ctrl+C".into());
     queue.roundtrip(&mut State)?;
     for (key, state) in [(LEFT_CTRL, 1), (C, 1), (C, 0), (LEFT_CTRL, 0)] {
         input.keyboard_key(key, state);

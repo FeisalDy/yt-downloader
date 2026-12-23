@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# builds the app and runs every test in docker: unit tests, the engine against YouTube, and a headless KDE session
+# usage: tests/run.sh [cargo|kde]    runs only that part
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ ${1:-cargo} =~ ^(cargo|kde)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
+
+tag=$(sha256sum tests/Dockerfile | cut -c1-12)
+for target in engine kde; do
+  docker image inspect "yt-downloader-$target:$tag" >/dev/null 2>&1 \
+    || docker build -q --target "$target" -t "yt-downloader-$target:$tag" tests
+done
+
+cargo_in_docker() {
+  docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/app" -w /app \
+    -e HOME=/tmp -e CARGO_HOME=/app/target/cargo-home "yt-downloader-engine:$tag" cargo "$@"
+}
+
+kde_session() {
+  local out
+  out=$(timeout 90 docker run --rm --init --cap-add SYS_NICE -v "$PWD:/app:ro" "yt-downloader-kde:$tag" bash -c '
+    mkdir -p ~/.local/share/applications
+    printf "[Desktop Entry]\nType=Application\nName=ctrl_c\nExec=/app/target/release/examples/ctrl_c\nX-KDE-Wayland-Interfaces=org_kde_kwin_fake_input\n" \
+      > ~/.local/share/applications/ctrl_c.desktop
+    KDE_FULL_SESSION=true KDE_SESSION_VERSION=6 XDG_MENU_PREFIX=plasma- KWIN_COMPOSE=Q QT_QPA_PLATFORM=wayland dbus-run-session -- sh -c "kbuildsycoca6 2>/dev/null; exec kwin_wayland --virtual --width 1280 --height 720 --no-lockscreen --exit-with-session \"python3 /app/tests/kde/session_test.py\"" 2>/tmp/kwin.log
+    tail -n 15 /tmp/kwin.log | sed "s/^/kwin: /"
+  ') || true
+  echo "$out"
+  grep -q "^RESULT PASSED" <<<"$out"
+}
+
+cargo_in_docker build -q --release --bins --examples --tests
+pids=()
+[[ ${1:-kde} == kde ]] && { kde_session & pids+=($!); }
+[[ ${1:-cargo} == cargo ]] && { cargo_in_docker test -q --release --lib --test engine -- --include-ignored & pids+=($!); }
+failed=0
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+exit $failed

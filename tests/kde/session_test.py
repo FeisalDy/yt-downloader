@@ -1,0 +1,183 @@
+"""Runs inside KWin: a focused window copies text while YT Downloader has no window."""
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from PyQt6.QtDBus import QDBusConnection, QDBusInterface
+from PyQt6.QtWidgets import QApplication, QLineEdit
+
+BIN = "/app/target/release"
+STAND_IN = "/app/tests/kde/bin"
+FOLDER = Path.home() / "Downloads/YT Downloader"
+app = QApplication(sys.argv)
+window = QLineEdit()
+window.resize(800, 60)
+window.show()
+failures = 0
+
+
+def pump(until, timeout=5.0):
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        app.processEvents()
+        if until():
+            return True
+        time.sleep(0.01)
+    return False
+
+
+def check(name, ok, detail=""):
+    global failures
+    failures += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  {name}  {'' if ok else detail}".rstrip(), flush=True)
+
+
+def press_ctrl_c():
+    return subprocess.run([f"{BIN}/examples/ctrl_c"], capture_output=True, text=True, timeout=10)
+
+
+def copy(text):
+    changes = []
+    clipboard = app.clipboard()
+    clipboard.dataChanged.connect(lambda: changes.append(1))
+    window.setText(text)
+    window.selectAll()
+    app.processEvents()
+    keys = press_ctrl_c()
+    ok = pump(lambda: changes and clipboard.text() == text)
+    clipboard.dataChanged.disconnect()
+    if not ok or not window.isActiveWindow():
+        check(f"copy {text!r}", False, f"focused={window.isActiveWindow()} {keys.stderr.strip()}")
+        sys.exit(1)
+
+
+def tray_property(name):
+    properties = QDBusInterface(
+        "org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher",
+        "org.freedesktop.DBus.Properties", QDBusConnection.sessionBus())
+    reply = properties.call("Get", "org.kde.StatusNotifierWatcher", name).arguments()
+    return reply[0] if reply else None
+
+
+def tray_item():
+    items = tray_property("RegisteredStatusNotifierItems") or []
+    return next((i.split("/")[0] for i in items if f"StatusNotifierItem-{downloader.pid}-" in i), None)
+
+
+def menu(method, *args, options=()):
+    out = subprocess.run(
+        ["busctl", "--user", "--json=short", *options, "--", "call", tray_item(), "/MenuBar", "com.canonical.dbusmenu",
+         method, *args], capture_output=True, text=True, timeout=10)
+    if out.returncode:
+        sys.exit(f"{method}: {out.stderr}")
+    return json.loads(out.stdout or "{}").get("data")
+
+
+def click(label):
+    _, (_, _, entries) = menu("GetLayout", "iias", "0", "-1", "0")
+    ids = [e["data"][0] for e in entries if e["data"][1].get("label", {}).get("data") == label]
+    check(f"tray menu has {label}", len(ids) == 1, entries)
+    menu("Event", "isvu", str(ids[0]), "clicked", "s", "", "0", options=["--expect-reply=no"])
+
+
+def start(before_tray_check=lambda: None):
+    global downloader
+    downloader = subprocess.Popen([f"{BIN}/yt-downloader"],
+                                  env=os.environ | {"PATH": f"{STAND_IN}:{os.environ['PATH']}"})
+    before_tray_check()
+    check("tray icon appears", pump(tray_item, 10))
+
+
+def saved():
+    return sorted(p.name for p in FOLDER.glob("*")) if FOLDER.exists() else []
+
+
+def expect_saved(name, *ids):
+    expected = sorted(f"{i} [1080p].mp4" for i in ids)
+    pump(lambda: saved() == expected)
+    check(name, saved() == expected, f"got {saved()}")
+
+
+def engine_processes():
+    found = []
+    for cmdline in Path("/proc").glob("[0-9]*/cmdline"):
+        try:
+            command = cmdline.read_bytes().replace(b"\0", b" ").decode()
+        except OSError:
+            continue
+        if f"{STAND_IN}/yt-dlp" in command or command.startswith("sleep 1000"):
+            found.append(command)
+    return found
+
+
+def start_tray_service_late():
+    global kded
+    pump(lambda: False, 1.5)
+    kded = subprocess.Popen(["kded6"], stderr=subprocess.DEVNULL)
+
+
+check("test window has focus", pump(window.isActiveWindow))
+start(start_tray_service_late)
+copy("https://youtu.be/FIRSTCOPY01")
+expect_saved("first link copied into an empty clipboard is saved", "FIRSTCOPY01")
+click("Quit")
+check("Quit ends the app", pump(lambda: downloader.poll() is not None))
+
+copy("https://youtu.be/BEFORESTART")
+start()
+copy("https://www.youtube.com/watch?v=AAAAAAAAAAA")
+expect_saved("link copied before start is ignored, new link is saved", "FIRSTCOPY01", "AAAAAAAAAAA")
+for text in ("just some text", "https://www.youtube.com/playlist?list=PL123",
+             "https://www.youtube.com/@channel", "see https://youtu.be/XXXXXXXXXXX"):
+    copy(text)
+copy("https://www.youtube.com/watch?v=BBBBBBBBBBB&list=PL123")
+expect_saved("other text is ignored, link with playlist is saved", "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB")
+
+frozen = subprocess.Popen([sys.executable, "/app/tests/kde/frozen_app.py"])
+pump(lambda: not window.isActiveWindow())
+press_ctrl_c()
+check("another app freezes while handing over its text", pump(
+    lambda: Path(f"/proc/{frozen.pid}/stat").read_text().rsplit(") ", 1)[1][0] == "T"))
+check("test window has focus again", pump(window.isActiveWindow))
+copy("https://youtu.be/AFTERFROZEN")
+expect_saved("Watching continues after an app froze",
+             "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN")
+frozen.kill()
+
+shell = subprocess.Popen(["plasmashell"], env=os.environ | {"QT_QUICK_BACKEND": "software"},
+                         stdout=subprocess.DEVNULL, stderr=open("/tmp/plasmashell.log", "w"))
+check("icon joins the Plasma tray that started after us",
+      pump(lambda: tray_property("IsStatusNotifierHostRegistered") is True and tray_item(), 20))
+pump(window.isActiveWindow)
+copy("https://www.youtube.com/shorts/DDDDDDDDDDD")
+expect_saved("short is saved with the full Plasma desktop running",
+             "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN", "DDDDDDDDDDD")
+
+check("Klipper is running", pump(
+    lambda: QDBusConnection.sessionBus().interface().isServiceRegistered("org.kde.klipper").value(), 20))
+link = "https://youtu.be/WITHKLIPPER"
+copy(link)
+expect_saved("link is saved with Klipper running", "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB",
+             "AFTERFROZEN", "DDDDDDDDDDD", "WITHKLIPPER")
+before = saved()
+# klipper reads from this process, so give it time without blocking on a call to it
+pump(lambda: False, 2)
+app.clipboard().clear()
+pump(lambda: False, 2)
+check("Klipper puts the text back when its owner is gone", app.clipboard().text() == link, app.clipboard().text())
+check("text put back by Klipper is not a new copy", saved() == before, saved())
+check("test window kept focus throughout", window.isActiveWindow())
+
+check("engine is not running while idle", not engine_processes(), engine_processes())
+copy("https://youtu.be/SLOWSLOWSLO")
+check("engine runs during a Download", pump(lambda: len(engine_processes()) == 2), engine_processes())
+click("Quit")
+check("Quit ends the app during a Download", pump(lambda: downloader.poll() is not None))
+check("Quit stops the engine and its children", pump(lambda: not engine_processes()), engine_processes())
+
+for process in (downloader, shell, kded):
+    process.terminate()
+print(f"RESULT {'FAILED' if failures else 'PASSED'} ({failures} failures)", flush=True)
