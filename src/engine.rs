@@ -8,13 +8,45 @@ use std::time::Duration;
 use std::{mem, thread};
 
 use rustix::process::{Pid, Signal, kill_process_group};
+use serde::{Deserialize, Serialize};
 
-// bounding both sides also keeps out 1440p ultrawide videos, which are under 1080 pixels high
-const FORMAT: &str = "bv*[width<=?1920][height<=?1920]+ba/b[width<=?1920][height<=?1920]";
-const PREFERENCE: &str = "lang,res:1080,vcodec:h264,acodec:aac";
 const ADULT_AGE: u32 = 18;
 const RETRY_DELAYS: [Duration; 3] =
     [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
+
+/// The highest resolution a Download may have.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Quality {
+    #[serde(rename = "720p")]
+    P720,
+    #[serde(rename = "1080p")]
+    P1080,
+    #[serde(rename = "best")]
+    Best,
+}
+
+impl Quality {
+    /// What yt-dlp may choose from.
+    fn format(self) -> String {
+        let filter = match self {
+            // bounding both sides also keeps out 1440p ultrawide videos, which are under 1080 pixels high
+            Self::P720 => "[width<=?1280][height<=?1280]",
+            Self::P1080 => "[width<=?1920][height<=?1920]",
+            // does not fit in MP4
+            Self::Best => "[vcodec!^=?vp8]",
+        };
+        format!("bv*{filter}+ba/b{filter}")
+    }
+
+    /// What yt-dlp prefers, the most important first.
+    fn preference(self) -> &'static str {
+        match self {
+            Self::P720 => "lang,res:720,vcodec:h264,acodec:aac",
+            Self::P1080 => "lang,res:1080,vcodec:h264,acodec:aac",
+            Self::Best => "lang,res,vcodec:h264,acodec:aac",
+        }
+    }
+}
 
 /// What becomes known about a Download while it is active.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,6 +61,9 @@ pub enum Event {
 
 /// Process groups of every running yt-dlp.
 static RUNNING: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+
+/// Held so that one Download does not remove the shared folder while another creates its own in it.
+static CHANGING_PARTIALS: Mutex<()> = Mutex::new(());
 
 /// Stops all engine processes because the app is quitting. Partial files stay for the next start.
 pub fn stop_for_quit() {
@@ -172,6 +207,7 @@ struct Fetched {
 pub fn download(
     video_id: &str,
     folder: &Path,
+    quality: Quality,
     cancel: &Cancel,
     mut on_event: impl FnMut(Event),
 ) -> Result<PathBuf, String> {
@@ -179,8 +215,8 @@ pub fn download(
 
     let result = with_retries(&RETRY_DELAYS, cancel, || {
         on_event(Event::Started);
-        fs::create_dir_all(&partial)?;
-        let fetched = fetch(video_id, &partial, cancel, &mut on_event)?;
+        create_partial(&partial)?;
+        let fetched = fetch(video_id, &partial, quality, cancel, &mut on_event)?;
         Ok(publish(&fetched, folder)?)
     });
 
@@ -200,9 +236,19 @@ fn partials(folder: &Path) -> PathBuf {
     folder.join(".partial")
 }
 
+pub fn has_partial(folder: &Path, video_id: &str) -> bool {
+    partials(folder).join(video_id).exists()
+}
+
+fn create_partial(partial: &Path) -> io::Result<()> {
+    let _changing = CHANGING_PARTIALS.lock().unwrap();
+    fs::create_dir_all(partial)
+}
+
 pub fn remove_partial(folder: &Path, video_id: &str) {
     let partials = partials(folder);
     let _ = fs::remove_dir_all(partials.join(video_id));
+    let _changing = CHANGING_PARTIALS.lock().unwrap();
     // fails while other Downloads have partial files
     let _ = fs::remove_dir(partials);
 }
@@ -243,6 +289,7 @@ fn with_retries<T>(
 fn fetch(
     video_id: &str,
     partial: &Path,
+    quality: Quality,
     cancel: &Cancel,
     on_event: impl FnMut(Event),
 ) -> Result<Fetched, Failure> {
@@ -255,7 +302,7 @@ fn fetch(
         .args(["--match-filters", &format!("!is_live & age_limit <? {ADULT_AGE}")])
         // a filtered video is not an error to yt-dlp, so this tells why there is no file
         .args(["--print", "pre_process:access %(live_status)s %(age_limit|0)s"])
-        .args(["--format", FORMAT, "--format-sort", PREFERENCE])
+        .args(["--format", &quality.format(), "--format-sort", quality.preference()])
         .args(["--merge-output-format", "mp4", "--remux-video", "mp4"])
         // leaves room for the resolution and number within the 255 bytes a file name may have
         .args(["--output", "%(title).200B.%(ext)s"])
@@ -504,6 +551,23 @@ mod tests {
         assert!(!keeps_partial::<()>(&Err(Failure::temporary("Something went wrong"))));
         assert!(!keeps_partial::<()>(&Err(Failure::CANCELLED)));
         assert!(!keeps_partial(&Ok(())));
+    }
+
+    #[test]
+    fn a_download_can_start_while_another_ends() {
+        let folder = std::env::temp_dir().join(format!("yt-downloader-partials-{}", std::process::id()));
+        thread::scope(|scope| {
+            for video_id in ["AAAAAAAAAAA", "BBBBBBBBBBB"] {
+                let folder = &folder;
+                scope.spawn(move || {
+                    for _ in 0..2000 {
+                        create_partial(&partials(folder).join(video_id)).unwrap();
+                        remove_partial(folder, video_id);
+                    }
+                });
+            }
+        });
+        fs::remove_dir(folder).unwrap();
     }
 
     // the outputs are shortened copies of what yt-dlp 2026.12.12 printed

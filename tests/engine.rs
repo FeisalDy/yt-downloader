@@ -3,10 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use yt_downloader::engine::{self, Cancel, Event};
+use yt_downloader::engine::{self, Cancel, Event, Quality};
 
 fn download(video_id: &str, folder: &Path) -> Result<PathBuf, String> {
-    engine::download(video_id, folder, &Cancel::default(), |_| {})
+    engine::download(video_id, folder, Quality::P1080, &Cancel::default(), |_| {})
 }
 
 fn empty_folder(name: &str) -> PathBuf {
@@ -46,6 +46,20 @@ fn a_4k_video_is_saved_as_a_1080p_h264_mp4() {
     assert_eq!(probe(&file, "v:0", "stream=codec_name,width,height"), "h264,1920,1080");
     assert_eq!(probe(&file, "a:0", "stream=codec_name"), "aac");
     assert!(probe(&file, "v:0", "format=format_name").contains("mp4"));
+}
+
+#[test]
+#[ignore = "needs internet"]
+fn quality_limits_or_raises_the_resolution() {
+    for (quality, name, size) in [(Quality::P720, "[720p].mp4", "1280,720"), (Quality::Best, "[2160p].mp4", "3840,2160")] {
+        let folder = empty_folder(name);
+        let file = engine::download("n5cW4FpGvhI", &folder, quality, &Cancel::default(), |_| {}).unwrap();
+
+        assert!(file.to_str().unwrap().ends_with(name), "{file:?}");
+        assert_eq!(probe(&file, "v:0", "stream=width,height"), size);
+        assert!(probe(&file, "v:0", "format=format_name").contains("mp4"));
+        assert!(!probe(&file, "a:0", "stream=codec_name").is_empty());
+    }
 }
 
 #[test]
@@ -125,7 +139,7 @@ fn cancelling_an_active_download_removes_its_partial_file() {
     let folder = empty_folder("cancel");
     let cancel = Cancel::default();
     let mut partial_existed = false;
-    let result = engine::download("n5cW4FpGvhI", &folder, &cancel, |event| {
+    let result = engine::download("n5cW4FpGvhI", &folder, Quality::P1080, &cancel, |event| {
         if let Event::Progress(percent) = event {
             assert!(percent < 100, "cancelled too late");
             partial_existed = folder.join(".partial/n5cW4FpGvhI").exists();
@@ -147,7 +161,7 @@ fn cancelling_a_queued_download_removes_what_an_earlier_run_left() {
     let cancel = Cancel::default();
     cancel.cancel();
 
-    let result = engine::download("AAAAAAAAAAA", &folder, &cancel, |event| panic!("{event:?}"));
+    let result = engine::download("AAAAAAAAAAA", &folder, Quality::P1080, &cancel, |event| panic!("{event:?}"));
 
     assert_eq!(result.unwrap_err(), "Cancelled");
     assert!(names_in(&folder).is_empty());
@@ -158,7 +172,7 @@ fn cancelling_a_queued_download_removes_what_an_earlier_run_left() {
 fn title_thumbnail_and_progress_are_reported_while_downloading() {
     let folder = empty_folder("events");
     let mut events = Vec::new();
-    engine::download("jNQXAC9IVRw", &folder, &Cancel::default(), |event| {
+    engine::download("jNQXAC9IVRw", &folder, Quality::P1080, &Cancel::default(), |event| {
         // Started comes before anything exists
         if event == Event::Started {
             return events.push(event);

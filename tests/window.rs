@@ -1,5 +1,8 @@
 //! Clicks through the window without a display. Run by tests/run.sh, which puts a stand-in xdg-open on PATH.
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -10,23 +13,23 @@ use iced::theme::{Mode, Theme};
 use iced::{Task, window};
 use iced_test::runtime::{Action, task};
 use iced_test::{selector, simulator};
-use yt_downloader::app::{App, Message, QueuedDownload};
-use yt_downloader::engine::Event;
+use yt_downloader::app::{App, Message, StartedDownload};
+use yt_downloader::engine::{Event, Quality};
 use yt_downloader::notifications::Notification;
 
 struct Running {
     app: App,
-    queued: Receiver<QueuedDownload>,
+    started: Receiver<StartedDownload>,
     paused: Receiver<bool>,
     notifications: Receiver<Notification>,
 }
 
 fn start(data: &Path) -> Running {
-    let (queue, queued) = mpsc::channel();
+    let (engine, started) = mpsc::channel();
     let (tray, paused) = mpsc::channel();
     let (notifier, notifications) = mpsc::channel();
-    let app = App::load(data.to_owned(), &data.join("videos"), queue, tray, notifier);
-    Running { app, queued, paused, notifications }
+    let app = App::load(data.to_owned(), data.join("videos"), engine, tray, notifier);
+    Running { app, started, paused, notifications }
 }
 
 impl Running {
@@ -38,14 +41,23 @@ impl Running {
         self.send(Message::VideoLink { video_id: video_id.into(), copied });
     }
 
-    fn copy(&mut self, video_id: &str) -> QueuedDownload {
+    fn copy(&mut self, video_id: &str) -> StartedDownload {
         self.send_link(video_id, Instant::now());
-        self.queued.try_recv().unwrap()
+        self.started.try_recv().unwrap()
+    }
+
+    /// Lets every Download start as soon as it is copied.
+    fn allow_five_at_once(&mut self) {
+        self.send(Message::SetDownloadsAtOnce(5));
+    }
+
+    fn started_ids(&self) -> Vec<String> {
+        self.started.try_iter().map(|download| download.video_id).collect()
     }
 
     fn ignores(&mut self, video_id: &str) -> bool {
         self.send_link(video_id, Instant::now());
-        self.queued.try_recv().is_err()
+        self.started.try_recv().is_err()
     }
 
     /// What the tray was last told.
@@ -71,9 +83,23 @@ impl Running {
         self.send(message);
     }
 
+    fn open_window(&mut self) -> window::Id {
+        let mut actions = task::into_stream(self.app.update(Message::ShowWindow)).unwrap();
+        while let Some(action) = block_on(actions.next()) {
+            if let Action::Window(iced_test::runtime::window::Action::Open(id, ..)) = action {
+                return id;
+            }
+        }
+        panic!("no window was opened");
+    }
+
     fn click_watching_switch(&mut self) {
+        self.click_switch("watching");
+    }
+
+    fn click_switch(&mut self, id: &'static str) {
         let mut ui = simulator(self.app.view(window::Id::unique()));
-        ui.click(selector::id("watching")).unwrap();
+        ui.click(selector::id(id)).unwrap();
         let messages: Vec<_> = ui.into_messages().collect();
         for message in messages {
             self.send(message);
@@ -205,18 +231,19 @@ fn a_failed_download_keeps_its_reason_after_a_restart_and_can_be_retried() {
     running.send(Message::Finished(download.id, Err("No internet connection".into())));
 
     let mut running = start(&data);
-    assert!(running.queued.try_recv().is_err());
+    assert!(running.started.try_recv().is_err());
     assert!(running.shows("No internet connection"));
 
     running.click("Retry");
     assert!(running.shows("Queued"));
     assert!(!running.shows("No internet connection"));
-    assert_eq!(running.queued.try_recv().unwrap().video_id, "AAAAAAAAAAA");
+    assert_eq!(running.started.try_recv().unwrap().video_id, "AAAAAAAAAAA");
 }
 
 #[test]
 fn a_retried_download_goes_to_the_end_of_the_queue() {
     let mut running = start(&empty_folder("retry-order"));
+    running.allow_five_at_once();
     let first = running.copy("AAAAAAAAAAA");
     running.send(Message::Engine(first.id, Event::Title("First".into())));
     running.send(Message::Finished(first.id, Err("No internet connection".into())));
@@ -231,6 +258,7 @@ fn a_retried_download_goes_to_the_end_of_the_queue() {
 fn cancelling_a_queued_or_active_download_takes_it_off_the_list() {
     let data = empty_folder("cancel");
     let mut running = start(&data);
+    running.allow_five_at_once();
     let active = running.copy("AAAAAAAAAAA");
     running.send(Message::Engine(active.id, Event::Progress(42)));
     let queued = running.copy("BBBBBBBBBBB");
@@ -248,13 +276,14 @@ fn cancelling_a_queued_or_active_download_takes_it_off_the_list() {
 
     running.click("Cancel");
     assert!(queued.cancel.is_cancelled());
-    assert!(start(&data).queued.try_recv().is_err());
+    assert!(start(&data).started.try_recv().is_err());
 }
 
 #[test]
 fn unfinished_downloads_continue_in_order_after_a_restart() {
     let data = empty_folder("resume");
     let mut running = start(&data);
+    running.allow_five_at_once();
     let active = running.copy("AAAAAAAAAAA");
     running.send(Message::Engine(active.id, Event::Started));
     running.send(Message::Engine(active.id, Event::Title("Me at the zoo".into())));
@@ -263,8 +292,7 @@ fn unfinished_downloads_continue_in_order_after_a_restart() {
 
     let running = start(&data);
     assert!(running.shows("Me at the zoo"));
-    let queued: Vec<_> = running.queued.try_iter().map(|download| download.video_id).collect();
-    assert_eq!(queued, ["AAAAAAAAAAA", "BBBBBBBBBBB"]);
+    assert_eq!(running.started_ids(), ["AAAAAAAAAAA", "BBBBBBBBBBB"]);
 }
 
 fn leave_partial(data: &Path, video_id: &str) -> PathBuf {
@@ -291,6 +319,7 @@ fn removing_a_failed_download_removes_its_partial_file() {
 fn starting_removes_only_partial_files_that_nothing_will_continue() {
     let data = empty_folder("sweep");
     let mut running = start(&data);
+    running.allow_five_at_once();
     let failed = running.copy("AAAAAAAAAAA");
     running.send(Message::Finished(failed.id, Err("No internet connection".into())));
     running.copy("BBBBBBBBBBB");
@@ -311,7 +340,7 @@ fn a_history_from_before_the_queue_is_still_read() {
     let running = start(&data);
     assert!(running.shows("Old"));
     assert!(running.shows("Open file"));
-    assert!(running.queued.try_recv().is_err());
+    assert!(running.started.try_recv().is_err());
 }
 
 #[test]
@@ -351,7 +380,7 @@ fn links_copied_while_paused_are_ignored_even_after_resuming() {
 
     running.send(Message::Resume);
     assert!(!running.tray_is_paused());
-    assert!(running.queued.try_recv().is_err());
+    assert!(running.started.try_recv().is_err());
     assert!(!running.shows("youtu.be/AAAAAAAAAAA"));
     assert!(!running.ignores("BBBBBBBBBBB"));
 }
@@ -364,7 +393,7 @@ fn a_link_copied_while_paused_but_read_after_resuming_is_ignored() {
     running.send(Message::Resume);
 
     running.send_link("AAAAAAAAAAA", copied);
-    assert!(running.queued.try_recv().is_err());
+    assert!(running.started.try_recv().is_err());
 }
 
 #[test]
@@ -434,6 +463,7 @@ fn only_a_pause_until_resumed_survives_a_restart() {
 fn pausing_leaves_active_and_queued_downloads_alone() {
     let data = empty_folder("paused-downloads");
     let mut running = start(&data);
+    running.allow_five_at_once();
     let active = running.copy("AAAAAAAAAAA");
     running.send(Message::Engine(active.id, Event::Progress(42)));
     let queued = running.copy("BBBBBBBBBBB");
@@ -446,8 +476,7 @@ fn pausing_leaves_active_and_queued_downloads_alone() {
     assert!(running.shows("Queued"));
 
     // also when the app restarts while Paused
-    let continued: Vec<_> = start(&data).queued.try_iter().map(|download| download.video_id).collect();
-    assert_eq!(continued, ["AAAAAAAAAAA", "BBBBBBBBBBB"]);
+    assert_eq!(start(&data).started_ids(), ["AAAAAAAAAAA", "BBBBBBBBBBB"]);
 }
 
 #[test]
@@ -556,4 +585,240 @@ fn a_download_that_fails_before_its_title_is_known_is_named_by_its_link() {
     let download = running.copy("AAAAAAAAAAA");
     running.send(Message::Finished(download.id, Err("This video is private".into())));
     assert_eq!(running.notified().0, "youtu.be/AAAAAAAAAAA");
+}
+
+/// Whether the task ends the app.
+fn quits(task: Task<Message>) -> bool {
+    task::into_stream(task).is_some_and(|mut actions| matches!(block_on(actions.next()), Some(Action::Exit)))
+}
+
+#[test]
+fn downloads_beyond_the_limit_wait_until_another_ends() {
+    let mut running = start(&empty_folder("limit"));
+    let first = running.copy("AAAAAAAAAAA");
+    running.send_link("BBBBBBBBBBB", Instant::now());
+    running.send_link("CCCCCCCCCCC", Instant::now());
+    assert!(running.started_ids().is_empty());
+
+    running.send(Message::Finished(first.id, Err("This video is private".into())));
+    assert_eq!(running.started_ids(), ["BBBBBBBBBBB"]);
+}
+
+#[test]
+fn a_higher_limit_starts_waiting_downloads_at_once_and_survives_a_restart() {
+    let data = empty_folder("limit-raised");
+    let mut running = start(&data);
+    for video_id in ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "DDDDDDDDDDD"] {
+        running.send_link(video_id, Instant::now());
+    }
+    assert_eq!(running.started_ids(), ["AAAAAAAAAAA"]);
+
+    running.click("Settings");
+    running.click("3");
+    assert_eq!(running.started_ids(), ["BBBBBBBBBBB", "CCCCCCCCCCC"]);
+    assert_eq!(start(&data).started_ids(), ["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"]);
+}
+
+#[test]
+fn a_lower_limit_lets_active_downloads_finish() {
+    let mut running = start(&empty_folder("limit-lowered"));
+    running.allow_five_at_once();
+    let first = running.copy("AAAAAAAAAAA");
+    let second = running.copy("BBBBBBBBBBB");
+    running.send(Message::SetDownloadsAtOnce(1));
+    assert!(!second.cancel.is_cancelled());
+
+    running.send_link("CCCCCCCCCCC", Instant::now());
+    running.send(Message::Finished(first.id, Err("This video is private".into())));
+    assert!(running.started_ids().is_empty());
+    running.send(Message::Finished(second.id, Err("This video is private".into())));
+    assert_eq!(running.started_ids(), ["CCCCCCCCCCC"]);
+}
+
+#[test]
+fn the_same_video_never_downloads_twice_at_once() {
+    let mut running = start(&empty_folder("same-video"));
+    running.allow_five_at_once();
+    let first = running.copy("AAAAAAAAAAA");
+    // cancelled, but the engine has yet to stop and remove the partial file
+    running.send(Message::Cancel(first.id));
+    running.send_link("AAAAAAAAAAA", Instant::now());
+    running.send_link("BBBBBBBBBBB", Instant::now());
+    assert_eq!(running.started_ids(), ["BBBBBBBBBBB"]);
+
+    running.send(Message::Finished(first.id, Err("Cancelled".into())));
+    assert_eq!(running.started_ids(), ["AAAAAAAAAAA"]);
+}
+
+#[test]
+fn quality_applies_to_the_next_download_and_survives_a_restart() {
+    let data = empty_folder("quality");
+    let mut running = start(&data);
+    let first = running.copy("AAAAAAAAAAA");
+    assert_eq!(first.quality, Quality::P1080);
+    running.send_link("BBBBBBBBBBB", Instant::now());
+
+    running.click("Settings");
+    running.click("720p");
+    running.send(Message::Finished(first.id, Ok(data.join("video.mp4"))));
+    assert_eq!(running.started.try_recv().unwrap().quality, Quality::P720);
+
+    running.click("Best");
+    assert_eq!(start(&data).started.try_recv().unwrap().quality, Quality::Best);
+}
+
+#[test]
+fn a_chosen_folder_is_used_from_then_on_and_existing_files_stay() {
+    let data = empty_folder("folder");
+    let (old, new) = (data.join("videos"), data.join("elsewhere"));
+    fs::create_dir_all(&old).unwrap();
+    fs::create_dir_all(&new).unwrap();
+    fs::write(old.join("video.mp4"), "video").unwrap();
+    let mut running = start(&data);
+    running.click("Settings");
+    assert!(running.shows(old.to_str().unwrap()));
+
+    running.send(Message::FolderChosen(Ok(Some(new.clone()))));
+    assert!(running.shows(new.to_str().unwrap()));
+    assert_eq!(running.copy("AAAAAAAAAAA").folder, new);
+    assert_eq!(fs::read_to_string(old.join("video.mp4")).unwrap(), "video");
+    assert_eq!(fs::read_dir(&new).unwrap().count(), 0);
+    assert_eq!(start(&data).started.try_recv().unwrap().folder, new);
+}
+
+#[test]
+fn closing_the_folder_dialog_changes_nothing() {
+    let data = empty_folder("folder-cancelled");
+    let mut running = start(&data);
+    running.send(Message::FolderChosen(Ok(None)));
+    assert_eq!(running.copy("AAAAAAAAAAA").folder, data.join("videos"));
+}
+
+#[test]
+fn a_folder_that_cannot_be_written_to_is_refused_with_a_message() {
+    let data = empty_folder("folder-refused");
+    let locked = data.join("locked");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    let mut running = start(&data);
+    running.click("Settings");
+
+    running.send(Message::FolderChosen(Ok(Some(locked.clone()))));
+    let message = format!("Files cannot be saved in {}. Choose another folder.", locked.display());
+    assert!(running.shows(&message));
+    assert_eq!(running.copy("AAAAAAAAAAA").folder, data.join("videos"));
+
+    running.send(Message::FolderChosen(Ok(Some(data.clone()))));
+    assert!(!running.shows(&message));
+}
+
+#[test]
+fn a_download_with_a_partial_file_continues_in_its_old_folder() {
+    let data = empty_folder("folder-partial");
+    let new = data.join("elsewhere");
+    fs::create_dir_all(&new).unwrap();
+    let mut running = start(&data);
+    running.allow_five_at_once();
+    running.copy("AAAAAAAAAAA");
+    let failed = running.copy("BBBBBBBBBBB");
+    let partials = [leave_partial(&data, "AAAAAAAAAAA"), leave_partial(&data, "BBBBBBBBBBB")];
+    running.send(Message::Finished(failed.id, Err("No internet connection".into())));
+    running.send(Message::FolderChosen(Ok(Some(new.clone()))));
+
+    let mut running = start(&data);
+    assert_eq!(running.started.try_recv().unwrap().folder, data.join("videos"));
+    running.click("Retry");
+    assert_eq!(running.started.try_recv().unwrap().folder, data.join("videos"));
+    assert!(partials.iter().all(|partial| partial.exists()));
+}
+
+#[test]
+fn a_retry_without_a_partial_file_uses_the_new_folder() {
+    let data = empty_folder("folder-retry");
+    let new = data.join("elsewhere");
+    fs::create_dir_all(&new).unwrap();
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Finished(download.id, Err("The disk is full".into())));
+    running.send(Message::FolderChosen(Ok(Some(new.clone()))));
+
+    running.click("Retry");
+    assert_eq!(running.started.try_recv().unwrap().folder, new);
+}
+
+#[test]
+fn a_folder_whose_name_cannot_be_stored_is_refused() {
+    let data = empty_folder("folder-name");
+    let folder = data.join(OsStr::from_bytes(b"caf\xe9"));
+    fs::create_dir_all(&folder).unwrap();
+    let mut running = start(&data);
+    running.send(Message::FolderChosen(Ok(Some(folder))));
+    assert_eq!(running.copy("AAAAAAAAAAA").folder, data.join("videos"));
+}
+
+#[test]
+fn a_history_from_before_the_settings_belongs_to_the_default_folder() {
+    let data = empty_folder("folder-old-history");
+    let old = r#"[{"video_id": "AAAAAAAAAAA", "title": "Old", "file": null, "reason": "No internet connection"}]"#;
+    fs::write(data.join("history.json"), old).unwrap();
+    fs::write(data.join("settings.json"), format!(r#"{{"folder": {data:?}}}"#)).unwrap();
+    let partial = leave_partial(&data, "AAAAAAAAAAA");
+
+    start(&data).click("Remove from list");
+    assert!(!partial.exists());
+}
+
+#[test]
+fn closing_the_window_quits_only_when_set_to() {
+    let data = empty_folder("close-button");
+    let mut running = start(&data);
+    let window = running.open_window();
+    assert!(!quits(running.app.update(Message::WindowClosed(window))));
+
+    running.click("Settings");
+    running.click("Quit");
+    let mut running = start(&data);
+    let first = running.open_window();
+    // showing the window again replaces it, which is not the user closing it
+    let second = running.open_window();
+    assert!(!quits(running.app.update(Message::WindowClosed(first))));
+    assert!(quits(running.app.update(Message::WindowClosed(second))));
+
+    running.click("Settings");
+    running.click("Keep running");
+    let window = running.open_window();
+    assert!(!quits(running.app.update(Message::WindowClosed(window))));
+}
+
+#[test]
+fn only_the_finished_notification_can_be_silenced() {
+    let data = empty_folder("silenced");
+    let mut running = start(&data);
+    running.click("Settings");
+    running.click_switch("notify-finished");
+
+    let mut running = start(&data);
+    let download = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(download.id, Event::Title("Me at the zoo".into())));
+    assert_eq!(running.notified().1, "Download started");
+    running.send(Message::Finished(download.id, Ok(data.join("video.mp4"))));
+    // otherwise it would still say that the Download started
+    assert!(matches!(running.notifications.try_recv(), Ok(Notification::Close(id)) if id == download.id));
+    assert!(running.notifications.try_recv().is_err());
+
+    let download = running.copy("BBBBBBBBBBB");
+    running.send(Message::Finished(download.id, Err("This video is private".into())));
+    assert_eq!(running.notified().1, "Download failed: This video is private");
+}
+
+#[test]
+fn damaged_settings_fall_back_to_the_defaults() {
+    for (damaged, kept_aside) in [("{\"quality", true), ("[]x", true), (r#"{"downloads_at_once": 0}"#, false)] {
+        let data = empty_folder("damaged-settings");
+        fs::write(data.join("settings.json"), damaged).unwrap();
+        let mut running = start(&data);
+        let download = running.copy("AAAAAAAAAAA");
+        assert_eq!((download.quality, download.folder), (Quality::P1080, data.join("videos")));
+        assert_eq!(data.join("settings.json.damaged").exists(), kept_aside);
+    }
 }

@@ -1,10 +1,12 @@
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::{fs, io, mem};
+use std::{fs, mem};
 
 use iced::widget::image;
 use serde::{Deserialize, Serialize};
 
 use crate::engine::{self, Cancel, Event};
+use crate::storage;
 
 pub type Id = u64;
 
@@ -18,6 +20,8 @@ pub enum State {
 pub struct Download {
     pub id: Id,
     pub video_id: String,
+    /// Where it is saved, with its partial file.
+    pub folder: PathBuf,
     pub title: Option<String>,
     pub thumbnail: Option<image::Handle>,
     pub state: State,
@@ -48,27 +52,26 @@ struct Record {
     file: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    #[serde(default)]
+    folder: Option<PathBuf>,
 }
 
 /// Every Download in the list, kept on disk until removed or cancelled.
 pub struct Downloads {
     data: PathBuf,
-    folder: PathBuf,
     // oldest first
     list: Vec<Download>,
     next_id: Id,
 }
 
 impl Downloads {
-    /// Reads the list from `data`. `folder` is where videos are saved.
-    pub fn load(data: PathBuf, folder: PathBuf) -> Self {
-        let records = read_history(&data.join("history.json")).unwrap_or_else(|e| {
-            eprintln!("cannot read the history: {e}");
-            Vec::new()
-        });
-        let mut downloads = Self { data, folder, list: Vec::new(), next_id: 0 };
+    /// Reads the list from `data`. `folder` is where videos are saved now, and
+    /// `default_folder` where they were before the user could choose.
+    pub fn load(data: PathBuf, folder: &Path, default_folder: &Path) -> Self {
+        let records: Vec<Record> = storage::read(&data.join("history.json"));
+        let mut downloads = Self { data, list: Vec::new(), next_id: 0 };
         for record in records {
-            let id = downloads.push(record.video_id);
+            let id = downloads.push(record.video_id, record.folder.unwrap_or_else(|| default_folder.to_owned()));
             let thumbnail = downloads.stored_thumbnail(id);
             if let Some(download) = downloads.get_mut(id) {
                 download.title = record.title;
@@ -81,27 +84,30 @@ impl Downloads {
             }
         }
         // left behind if the app quit while cancelling
-        engine::remove_partials_except(&downloads.folder, |video_id| {
-            downloads.list.iter().any(|d| {
-                d.video_id == video_id && !matches!(d.state, State::Completed { .. })
-            })
-        });
+        let folders: BTreeSet<_> = downloads.list.iter().map(|d| d.folder.as_path()).chain([folder]).collect();
+        for folder in folders {
+            engine::remove_partials_except(folder, |video_id| {
+                downloads.list.iter().any(|d| {
+                    d.video_id == video_id && d.folder == folder && !matches!(d.state, State::Completed { .. })
+                })
+            });
+        }
         downloads
     }
 
     /// Adds a queued Download.
-    pub fn add(&mut self, video_id: String) -> Id {
-        let id = self.push(video_id);
+    pub fn add(&mut self, video_id: String, folder: PathBuf) {
+        self.push(video_id, folder);
         self.save();
-        id
     }
 
-    fn push(&mut self, video_id: String) -> Id {
+    fn push(&mut self, video_id: String, folder: PathBuf) -> Id {
         let id = self.next_id;
         self.next_id += 1;
         self.list.push(Download {
             id,
             video_id,
+            folder,
             title: None,
             thumbnail: None,
             state: State::Queued,
@@ -109,6 +115,18 @@ impl Downloads {
             announced: false,
         });
         id
+    }
+
+    /// Has to be called when a Download starts. It goes to `folder`, unless it continues from a partial
+    /// file in the folder it had before.
+    pub fn move_to(&mut self, id: Id, folder: &Path) {
+        if let Some(download) = self.get_mut(id)
+            && download.folder != folder
+            && !engine::has_partial(&download.folder, &download.video_id)
+        {
+            download.folder = folder.to_owned();
+            self.save();
+        }
     }
 
     /// Returns whether this is the first time the user is told that the Download started.
@@ -181,7 +199,7 @@ impl Downloads {
         let Some(path) = self.get(id).map(|d| self.thumbnail_path(&d.video_id)) else {
             return;
         };
-        if let Err(e) = write(&path, png) {
+        if let Err(e) = storage::write(&path, png) {
             eprintln!("cannot save the thumbnail: {e}");
         }
         let thumbnail = self.stored_thumbnail(id);
@@ -208,7 +226,9 @@ impl Downloads {
         let removed = self.list.remove(index);
         if self.list.iter().all(|d| d.video_id != removed.video_id) {
             let _ = fs::remove_file(self.thumbnail_path(&removed.video_id));
-            engine::remove_partial(&self.folder, &removed.video_id);
+        }
+        if self.list.iter().all(|d| (&d.video_id, &d.folder) != (&removed.video_id, &removed.folder)) {
+            engine::remove_partial(&removed.folder, &removed.video_id);
         }
         self.save();
     }
@@ -232,36 +252,15 @@ impl Downloads {
                     State::Failed { reason } => (None, Some(reason.clone())),
                     State::Queued | State::Active { .. } => (None, None),
                 };
-                Record { video_id: d.video_id.clone(), title: d.title.clone(), file, reason }
+                Record {
+                    video_id: d.video_id.clone(),
+                    title: d.title.clone(),
+                    file,
+                    reason,
+                    folder: Some(d.folder.clone()),
+                }
             })
             .collect();
-        let saved = serde_json::to_vec_pretty(&records)
-            .map_err(io::Error::from)
-            .and_then(|json| write(&self.data.join("history.json"), &json));
-        if let Err(e) = saved {
-            eprintln!("cannot save the history: {e}");
-        }
+        storage::save(&self.data.join("history.json"), &records);
     }
-}
-
-fn read_history(file: &Path) -> io::Result<Vec<Record>> {
-    let json = match fs::read(file) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        json => json?,
-    };
-    serde_json::from_slice(&json).map_err(|e| {
-        // the next save would replace it
-        let _ = fs::rename(file, file.with_extension("json.damaged"));
-        e.into()
-    })
-}
-
-/// Replaces the file in one step, so that quitting halfway leaves the old one intact.
-fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(folder) = file.parent() {
-        fs::create_dir_all(folder)?;
-    }
-    let new = file.with_extension("new");
-    fs::write(&new, bytes)?;
-    fs::rename(&new, file)
 }

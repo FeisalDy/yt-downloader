@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -14,8 +15,10 @@ use iced::theme::{self, Theme};
 use iced::{Center, Element, Fill, Size, Task, window};
 
 use crate::downloads::{Download, Downloads, Id, State};
-use crate::engine::{Cancel, Event};
+use crate::engine::{Cancel, Event, Quality};
+use crate::folder_dialog;
 use crate::notifications::Notification;
+use crate::settings::{DOWNLOADS_AT_ONCE, Settings};
 use crate::watching::Watching;
 
 // a longer sleep would end late, because it does not count the time the computer is suspended
@@ -23,15 +26,26 @@ const LONGEST_SLEEP: Duration = Duration::from_secs(5);
 
 /// A Download handed to the engine.
 #[derive(Debug)]
-pub struct QueuedDownload {
+pub struct StartedDownload {
     pub id: Id,
     pub video_id: String,
+    pub folder: PathBuf,
+    pub quality: Quality,
     pub cancel: Cancel,
+}
+
+/// What the window shows below the Watching switch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Section {
+    Downloads,
+    Settings,
 }
 
 #[derive(Debug, Clone)]
 pub enum Message {
     ShowWindow,
+    WindowClosed(window::Id),
+    ShowSection(Section),
     SystemTheme(theme::Mode),
     VideoLink { video_id: String, copied: Instant },
     PauseFor(Duration),
@@ -46,73 +60,107 @@ pub enum Message {
     OpenFile(Id),
     OpenFolder(Id),
     Remove(Id),
+    ChooseFolder,
+    /// The folder dialog was answered, or closed without choosing.
+    FolderChosen(Result<Option<PathBuf>, String>),
+    SetQuality(Quality),
+    SetDownloadsAtOnce(usize),
+    SetQuitOnClose(bool),
+    SetNotifyFinished(bool),
 }
 
 pub struct App {
     downloads: Downloads,
+    settings: Settings,
     watching: Watching,
-    queue: Sender<QueuedDownload>,
+    engine: Sender<StartedDownload>,
+    // what the engine has yet to finish, also if cancelled, with the video of each
+    running: HashMap<Id, String>,
     notifier: Sender<Notification>,
     window: Option<window::Id>,
+    section: Section,
+    folder_error: Option<String>,
     system_theme: theme::Mode,
 }
 
 impl App {
-    /// Starts with the history found in the `data` folder. Downloads are sent to `queue`, unfinished
-    /// ones from the last run first. `tray` is told whether Watching is Paused, and `notifier` what to tell the user.
+    /// Starts with the history and settings found in the `data` folder. Downloads are sent to `engine`
+    /// when it is their turn, unfinished ones from the last run first. `tray` is told whether Watching is Paused, and `notifier` what to tell the user.
     pub fn load(
         data: PathBuf,
-        folder: &Path,
-        queue: Sender<QueuedDownload>,
+        default_folder: PathBuf,
+        engine: Sender<StartedDownload>,
         tray: Sender<bool>,
         notifier: Sender<Notification>,
     ) -> Self {
         let watching = Watching::load(&data, tray);
-        let downloads = Downloads::load(data, folder.to_owned());
+        let settings = Settings::load(&data, default_folder);
+        let downloads = Downloads::load(data, settings.folder(), settings.default_folder());
         let mut app = Self {
             downloads,
+            settings,
             watching,
-            queue,
+            engine,
+            running: HashMap::new(),
             notifier,
             window: None,
+            section: Section::Downloads,
+            folder_error: None,
             system_theme: theme::Mode::None,
         };
-        let unfinished: Vec<_> = app
-            .downloads
-            .in_display_order()
-            .filter(|d| matches!(d.state, State::Queued))
-            .map(|d| d.id)
-            .collect();
-        for id in unfinished {
-            app.enqueue(id);
-        }
+        app.start_queued();
         app
     }
 
-    fn enqueue(&mut self, id: Id) {
-        let Some(download) = self.downloads.get(id) else {
-            return;
-        };
-        let queued = QueuedDownload {
-            id,
-            video_id: download.video_id.clone(),
-            cancel: download.cancel.clone(),
-        };
-        if self.queue.send(queued).is_err() {
-            self.fail(id, "The engine has stopped".into());
+    /// Starts queued Downloads up to the limit, with the settings of this moment.
+    fn start_queued(&mut self) {
+        while self.running.len() < self.settings.downloads_at_once() {
+            // two Downloads of one video would write to the same partial file
+            let next = self.downloads.in_display_order().find(|d| {
+                matches!(d.state, State::Queued) && self.running.values().all(|running| *running != d.video_id)
+            });
+            let Some(id) = next.map(|d| d.id) else {
+                return;
+            };
+            self.downloads.move_to(id, self.settings.folder());
+            let Some(download) = self.downloads.get(id) else {
+                return;
+            };
+            let started = StartedDownload {
+                id,
+                video_id: download.video_id.clone(),
+                folder: download.folder.clone(),
+                quality: self.settings.quality(),
+                cancel: download.cancel.clone(),
+            };
+            self.running.insert(id, started.video_id.clone());
+            if self.engine.send(started).is_err() {
+                self.running.remove(&id);
+                self.fail(id, "The engine has stopped".into());
+            }
         }
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::ShowWindow => return self.show_window(),
+            // showing the window again closes the previous one, which is not the user closing it
+            Message::WindowClosed(id) => {
+                if self.window == Some(id) {
+                    self.window = None;
+                    if self.settings.quit_on_close() {
+                        return iced::exit();
+                    }
+                }
+            }
+            Message::ShowSection(section) => self.section = section,
             // iced also reports "none" whenever a window opens on Wayland, whatever the system uses
             Message::SystemTheme(theme::Mode::None) => {}
             Message::SystemTheme(mode) => self.system_theme = mode,
             Message::VideoLink { video_id, copied } => {
                 if self.watching.reacts_to(copied) {
-                    let id = self.downloads.add(video_id);
-                    self.enqueue(id);
+                    self.downloads.add(video_id, self.settings.folder().to_owned());
+                    self.start_queued();
                 }
             }
             Message::PauseFor(duration) => {
@@ -132,11 +180,14 @@ impl App {
                     self.notify(id, "Download started", buttons);
                 }
             }
-            Message::Finished(id, Ok(file)) => {
-                self.downloads.complete(id, file);
-                self.notify(id, "Download finished", vec![("Open folder", Message::OpenFolder(id))]);
+            Message::Finished(id, result) => {
+                self.running.remove(&id);
+                match result {
+                    Ok(file) => self.complete(id, file),
+                    Err(reason) => self.fail(id, reason),
+                }
+                self.start_queued();
             }
-            Message::Finished(id, Err(reason)) => self.fail(id, reason),
             Message::Cancel(id) => {
                 self.downloads.cancel(id);
                 // it may have ended just before, and then its notification still counts
@@ -147,7 +198,7 @@ impl App {
             Message::Retry(id) => {
                 self.downloads.retry(id);
                 self.close_notification(id);
-                self.enqueue(id);
+                self.start_queued();
             }
             Message::OpenFile(id) => {
                 if let Some(file) = self.file(id) {
@@ -163,8 +214,43 @@ impl App {
                 self.downloads.remove(id);
                 self.close_notification(id);
             }
+            Message::ChooseFolder => {
+                self.folder_error = None;
+                let current = self.settings.folder().to_owned();
+                return on_thread(move || folder_dialog::choose(&current))
+                    .map(|chosen| Message::FolderChosen(chosen.map_err(|e| e.to_string())));
+            }
+            Message::FolderChosen(Ok(None)) => {}
+            Message::FolderChosen(Ok(Some(folder))) => {
+                let name = folder.display().to_string();
+                self.folder_error = self.settings.set_folder(folder).err().map(|e| {
+                    eprintln!("cannot write to {name}: {e}");
+                    format!("Files cannot be saved in {name}. Choose another folder.")
+                });
+            }
+            Message::FolderChosen(Err(e)) => {
+                eprintln!("cannot show the folder dialog: {e}");
+                self.folder_error = Some("The folder dialog cannot be opened.".into());
+            }
+            Message::SetQuality(quality) => self.settings.set_quality(quality),
+            Message::SetDownloadsAtOnce(limit) => {
+                self.settings.set_downloads_at_once(limit);
+                self.start_queued();
+            }
+            Message::SetQuitOnClose(quit) => self.settings.set_quit_on_close(quit),
+            Message::SetNotifyFinished(notify) => self.settings.set_notify_finished(notify),
         }
         Task::none()
+    }
+
+    fn complete(&mut self, id: Id, file: PathBuf) {
+        self.downloads.complete(id, file);
+        if self.settings.notify_finished() {
+            self.notify(id, "Download finished", vec![("Open folder", Message::OpenFolder(id))]);
+        } else {
+            // or it would keep saying that the Download started
+            self.close_notification(id);
+        }
     }
 
     fn fail(&mut self, id: Id, reason: String) {
@@ -217,34 +303,88 @@ impl App {
     }
 
     pub fn view(&self, _window: window::Id) -> Element<'_, Message> {
-        let mut rows = self.downloads.in_display_order().map(view_download).peekable();
-        let list: Element<_> = if rows.peek().is_none() {
-            center(text("Copy a link to a YouTube video to download it.")).into()
-        } else {
-            scrollable(column(rows).spacing(16).padding([0, 20])).width(Fill).height(Fill).into()
-        };
         let watching = toggler(!self.watching.is_paused())
             .label("Watching")
             .on_toggle(|on| if on { Message::Resume } else { Message::PauseUntilResumed });
-        let top = column![container(watching).id("watching"), text("Downloads").size(24)].spacing(16);
-        column![container(top).padding([0, 20]), list]
+        let sections = row![
+            choice("Downloads", Section::Downloads, self.section, Message::ShowSection),
+            choice("Settings", Section::Settings, self.section, Message::ShowSection),
+        ]
+        .spacing(8);
+        let top = column![container(watching).id("watching"), sections].spacing(16);
+        let section = match self.section {
+            Section::Downloads => self.view_downloads(),
+            Section::Settings => self.view_settings(),
+        };
+        column![container(top).padding([0, 20]), section]
             .spacing(16)
             .padding([20, 0])
             .into()
     }
+
+    fn view_downloads(&self) -> Element<'_, Message> {
+        let mut rows = self.downloads.in_display_order().map(view_download).peekable();
+        if rows.peek().is_none() {
+            center(text("Copy a link to a YouTube video to download it.")).into()
+        } else {
+            scrollable(column(rows).spacing(16).padding([0, 20])).width(Fill).height(Fill).into()
+        }
+    }
+
+    fn view_settings(&self) -> Element<'_, Message> {
+        let settings = &self.settings;
+        let folder = text(settings.folder().display().to_string()).wrapping(text::Wrapping::WordOrGlyph);
+        let change = button(text("Change").size(14)).style(button::secondary).on_press(Message::ChooseFolder);
+        let error = self.folder_error.as_ref().map(|error| text(error).size(14).style(text::danger));
+        let quality = [("720p", Quality::P720), ("1080p", Quality::P1080), ("Best", Quality::Best)]
+            .map(|(label, value)| choice(label, value, settings.quality(), Message::SetQuality));
+        let at_once = DOWNLOADS_AT_ONCE
+            .map(|limit| choice(limit.to_string(), limit, settings.downloads_at_once(), Message::SetDownloadsAtOnce));
+        let close = [("Keep running", false), ("Quit", true)]
+            .map(|(label, value)| choice(label, value, settings.quit_on_close(), Message::SetQuitOnClose));
+        let notify = toggler(settings.notify_finished()).on_toggle(Message::SetNotifyFinished);
+        let rows = column![
+            setting("Download folder", column![folder, change, error].spacing(8)),
+            setting("Maximum quality", row(quality).spacing(8)),
+            setting("Downloads at once", row(at_once).spacing(8)),
+            setting("Close button", row(close).spacing(8)),
+            setting("Notify when finished", container(notify).id("notify-finished")),
+        ];
+        scrollable(rows.spacing(20).padding([0, 20])).width(Fill).height(Fill).into()
+    }
+}
+
+/// Does something that takes long without holding up the window.
+fn on_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Task<T> {
+    let (done, ended) = oneshot::channel();
+    thread::spawn(move || done.send(work()));
+    // without a result only if the work panicked
+    Task::future(ended).then(|result| result.map_or_else(|_| Task::none(), Task::done))
 }
 
 fn wait_until(end: SystemTime) -> Task<()> {
-    let (done, ended) = oneshot::channel();
-    thread::spawn(move || {
+    on_thread(move || {
         while let Ok(left) = end.duration_since(SystemTime::now())
             && !left.is_zero()
         {
             thread::sleep(left.min(LONGEST_SLEEP));
         }
-        let _ = done.send(());
-    });
-    Task::perform(ended, |_| ())
+    })
+}
+
+/// One of several buttons, of which the current one stands out.
+fn choice<'a, T: Copy + PartialEq>(
+    label: impl text::IntoFragment<'a>,
+    value: T,
+    current: T,
+    message: impl Fn(T) -> Message,
+) -> Element<'a, Message> {
+    let style = if value == current { button::primary } else { button::secondary };
+    button(text(label).size(14)).style(style).on_press(message(value)).into()
+}
+
+fn setting<'a>(label: &'a str, control: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
+    row![text(label).width(180), control.into()].spacing(16).into()
 }
 
 fn view_download(download: &Download) -> Element<'_, Message> {
