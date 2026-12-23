@@ -2,7 +2,7 @@ use std::error::Error;
 use std::io::{self, Read};
 use std::sync::mpsc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use wl_clipboard_rs::paste::{self, Seat, get_mime_types};
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
@@ -12,6 +12,12 @@ const MAX_LINK_BYTES: u64 = 4096;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 // klipper marks old text this way when it puts it back after the app that owned it closed
 const PUT_BACK_BY_KLIPPER: &str = "application/x-kde-onlyReplaceEmpty";
+
+pub struct CopiedText {
+    pub text: String,
+    /// Reading the text can take a while, so this is earlier than when it is reported.
+    pub copied: Instant,
+}
 
 /// Reports text copied after `connect`, whichever app has focus.
 pub struct Clipboard {
@@ -34,8 +40,9 @@ impl Clipboard {
     }
 
     /// Waits for the next copied text. Returns `None` when the desktop session ends.
-    pub fn next_text(&mut self) -> Result<Option<String>, Box<dyn Error>> {
+    pub fn next_text(&mut self) -> Result<Option<CopiedText>, Box<dyn Error>> {
         while let Some(event) = self.watcher.next_event()? {
+            let copied = Instant::now();
             let ClipboardEvent::Changed { mime_types, mut offer, .. } = event else {
                 continue;
             };
@@ -51,7 +58,7 @@ impl Clipboard {
             // the app that owns the text may fail or freeze; that must not end Watching
             let bytes = offer.receive(mime).map_err(io::Error::other).and_then(read);
             match bytes.map(String::from_utf8) {
-                Ok(Ok(text)) => return Ok(Some(text)),
+                Ok(Ok(text)) => return Ok(Some(CopiedText { text, copied })),
                 Ok(Err(_)) => {}
                 Err(e) => eprintln!("cannot read the clipboard: {e}"),
             }

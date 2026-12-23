@@ -3,22 +3,26 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use iced::futures::{StreamExt, executor::block_on};
 use iced::theme::{Mode, Theme};
-use iced::window;
-use iced_test::simulator;
+use iced::{Task, window};
+use iced_test::runtime::{Action, task};
+use iced_test::{selector, simulator};
 use yt_downloader::app::{App, Message, QueuedDownload};
 use yt_downloader::engine::Event;
 
 struct Running {
     app: App,
     queued: Receiver<QueuedDownload>,
+    paused: Receiver<bool>,
 }
 
 fn start(data: &Path) -> Running {
     let (queue, queued) = mpsc::channel();
-    Running { app: App::load(data.to_owned(), &data.join("videos"), queue), queued }
+    let (tray, paused) = mpsc::channel();
+    Running { app: App::load(data.to_owned(), &data.join("videos"), queue, tray), queued, paused }
 }
 
 impl Running {
@@ -26,9 +30,32 @@ impl Running {
         let _ = self.app.update(message);
     }
 
+    fn send_link(&mut self, video_id: &str, copied: Instant) {
+        self.send(Message::VideoLink { video_id: video_id.into(), copied });
+    }
+
     fn copy(&mut self, video_id: &str) -> QueuedDownload {
-        self.send(Message::VideoLink(video_id.into()));
+        self.send_link(video_id, Instant::now());
         self.queued.try_recv().unwrap()
+    }
+
+    fn ignores(&mut self, video_id: &str) -> bool {
+        self.send_link(video_id, Instant::now());
+        self.queued.try_recv().is_err()
+    }
+
+    /// What the tray was last told.
+    fn tray_is_paused(&self) -> bool {
+        self.paused.try_iter().last().unwrap()
+    }
+
+    fn click_watching_switch(&mut self) {
+        let mut ui = simulator(self.app.view(window::Id::unique()));
+        ui.click(selector::id("watching")).unwrap();
+        let messages: Vec<_> = ui.into_messages().collect();
+        for message in messages {
+            self.send(message);
+        }
     }
 
     fn complete(&mut self, video_id: &str, title: &str, file: &Path) {
@@ -61,6 +88,14 @@ fn empty_folder(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&folder);
     fs::create_dir_all(&folder).unwrap();
     folder
+}
+
+/// Waits for the message a task ends with.
+fn finish(task: Task<Message>) -> Message {
+    match block_on(task::into_stream(task).unwrap().next()) {
+        Some(Action::Output(message)) => message,
+        _ => panic!("the task ended without a message"),
+    }
 }
 
 fn appears(file: &Path) -> bool {
@@ -281,4 +316,114 @@ fn opening_a_window_keeps_the_system_theme() {
     assert_eq!(theme(&running), Theme::Dark);
     running.send(Message::SystemTheme(Mode::Light));
     assert_eq!(theme(&running), Theme::Light);
+}
+
+#[test]
+fn links_copied_while_paused_are_ignored_even_after_resuming() {
+    let mut running = start(&empty_folder("paused"));
+    assert!(!running.tray_is_paused());
+
+    running.send(Message::PauseUntilResumed);
+    assert!(running.tray_is_paused());
+    assert!(running.ignores("AAAAAAAAAAA"));
+
+    running.send(Message::Resume);
+    assert!(!running.tray_is_paused());
+    assert!(running.queued.try_recv().is_err());
+    assert!(!running.shows("youtu.be/AAAAAAAAAAA"));
+    assert!(!running.ignores("BBBBBBBBBBB"));
+}
+
+#[test]
+fn a_link_copied_while_paused_but_read_after_resuming_is_ignored() {
+    let mut running = start(&empty_folder("late-link"));
+    running.send(Message::PauseUntilResumed);
+    let copied = Instant::now();
+    running.send(Message::Resume);
+
+    running.send_link("AAAAAAAAAAA", copied);
+    assert!(running.queued.try_recv().is_err());
+}
+
+#[test]
+fn the_window_switch_and_the_tray_agree() {
+    let mut running = start(&empty_folder("switch"));
+
+    running.click_watching_switch();
+    assert!(running.tray_is_paused());
+    assert!(running.ignores("AAAAAAAAAAA"));
+    running.click_watching_switch();
+    assert!(!running.tray_is_paused());
+    assert!(!running.ignores("AAAAAAAAAAA"));
+
+    // the switch turns on again after the tray paused, and off after the tray resumed
+    running.send(Message::PauseFor(Duration::from_secs(3600)));
+    running.click_watching_switch();
+    assert!(!running.tray_is_paused());
+    running.send(Message::PauseUntilResumed);
+    running.send(Message::Resume);
+    running.click_watching_switch();
+    assert!(running.tray_is_paused());
+}
+
+#[test]
+fn a_timed_pause_ends_by_itself() {
+    let mut running = start(&empty_folder("timed"));
+    let pause = running.app.update(Message::PauseFor(Duration::from_millis(50)));
+    assert!(running.tray_is_paused());
+    assert!(running.ignores("AAAAAAAAAAA"));
+
+    running.send(finish(pause));
+    assert!(!running.tray_is_paused());
+    assert!(!running.ignores("BBBBBBBBBBB"));
+}
+
+#[test]
+fn a_pause_does_not_end_when_an_earlier_one_would_have() {
+    for later in [Message::PauseFor(Duration::from_secs(3600)), Message::PauseUntilResumed] {
+        let mut running = start(&empty_folder("earlier-pause"));
+        let earlier = running.app.update(Message::PauseFor(Duration::from_millis(50)));
+        running.send(Message::Resume);
+        running.send(later);
+
+        running.send(finish(earlier));
+        assert!(running.tray_is_paused());
+        assert!(running.ignores("AAAAAAAAAAA"));
+    }
+}
+
+#[test]
+fn only_a_pause_until_resumed_survives_a_restart() {
+    let data = empty_folder("paused-restart");
+    start(&data).send(Message::PauseUntilResumed);
+    let mut running = start(&data);
+    assert!(running.tray_is_paused());
+    assert!(running.ignores("AAAAAAAAAAA"));
+
+    running.send(Message::Resume);
+    let mut running = start(&data);
+    assert!(!running.tray_is_paused());
+
+    running.send(Message::PauseFor(Duration::from_secs(3600)));
+    assert!(!start(&data).tray_is_paused());
+}
+
+#[test]
+fn pausing_leaves_active_and_queued_downloads_alone() {
+    let data = empty_folder("paused-downloads");
+    let mut running = start(&data);
+    let active = running.copy("AAAAAAAAAAA");
+    running.send(Message::Engine(active.id, Event::Progress(42)));
+    let queued = running.copy("BBBBBBBBBBB");
+
+    running.send(Message::PauseUntilResumed);
+    assert!(!active.cancel.is_cancelled());
+    assert!(!queued.cancel.is_cancelled());
+    running.send(Message::Engine(active.id, Event::Progress(43)));
+    assert!(running.shows("43%"));
+    assert!(running.shows("Queued"));
+
+    // also when the app restarts while Paused
+    let continued: Vec<_> = start(&data).queued.try_iter().map(|download| download.video_id).collect();
+    assert_eq!(continued, ["AAAAAAAAAAA", "BBBBBBBBBBB"]);
 }

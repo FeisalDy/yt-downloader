@@ -76,9 +76,24 @@ def menu(method, *args, options=()):
     return json.loads(out.stdout or "{}").get("data")
 
 
-def click(label):
+def menu_items():
+    """Every (id, label) in the tray menu, including submenus."""
+    def flatten(entries):
+        for entry in entries:
+            item, properties, children = entry["data"]
+            yield item, properties.get("label", {}).get("data")
+            yield from flatten(children)
     _, (_, _, entries) = menu("GetLayout", "iias", "0", "-1", "0")
-    ids = [e["data"][0] for e in entries if e["data"][1].get("label", {}).get("data") == label]
+    return list(flatten(entries))
+
+
+def offers(*labels):
+    return pump(lambda: [label for _, label in menu_items()] == list(labels))
+
+
+def click(label):
+    entries = menu_items()
+    ids = [i for i, l in entries if l == label]
     check(f"tray menu has {label}", len(ids) == 1, entries)
     menu("Event", "isvu", str(ids[0]), "clicked", "s", "", "0", options=["--expect-reply=no"])
 
@@ -199,6 +214,32 @@ focus_test_window()
 copy("https://youtu.be/AFTERCLOSED")
 expect_saved("Watching continues after the window is closed",
              "FIRSTCOPY01", "AAAAAAAAAAA", "BBBBBBBBBBB", "AFTERFROZEN", "AFTERCLOSED")
+
+WATCHING_MENU = ("Open", "Pause", "15 minutes", "1 hour", "Until resumed", "Quit")
+PAUSED_MENU = ("Open", "Resume", "Quit")
+before = saved()
+check("the tray menu offers to pause", offers(*WATCHING_MENU), menu_items())
+for length, video_id in (("15 minutes", "PAUSED15MIN"), ("1 hour", "PAUSED1HOUR"),
+                         ("Until resumed", "PAUSEDUNTIL")):
+    click(length)
+    check(f"the tray menu offers Resume after pausing: {length}", offers(*PAUSED_MENU), menu_items())
+    copy(f"https://youtu.be/{video_id}")
+    pump(lambda: False, 1)
+    check("link copied while Paused is ignored", saved() == before, saved())
+    if length != "Until resumed":
+        click("Resume")
+        check("the tray menu offers to pause again", offers(*WATCHING_MENU), menu_items())
+click("Quit")
+check("Quit ends the app while Paused", pump(lambda: downloader.poll() is not None))
+start()
+check("the pause until resumed survives a restart", offers(*PAUSED_MENU), menu_items())
+copy("https://youtu.be/PAUSEDAGAIN")
+# the app knows about the copy by then, but cannot read the text while this process sleeps
+time.sleep(0.2)
+click("Resume")
+check("the tray menu offers to pause after resuming", offers(*WATCHING_MENU), menu_items())
+pump(lambda: False, 1)
+check("link copied while Paused is ignored after resuming", saved() == before, saved())
 
 shell = subprocess.Popen(["plasmashell"], env=os.environ | {"QT_QUICK_BACKEND": "software"},
                          stdout=subprocess.DEVNULL, stderr=open("/tmp/plasmashell.log", "w"))

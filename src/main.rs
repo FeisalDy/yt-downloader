@@ -7,7 +7,7 @@ use iced::{Task, system};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use rustix::process::{Signal, kill_current_process_group, setpgid};
 use yt_downloader::app::{App, Message, QueuedDownload};
-use yt_downloader::clipboard::Clipboard;
+use yt_downloader::clipboard::{Clipboard, CopiedText};
 use yt_downloader::instance::Instance;
 use yt_downloader::{engine, link, tray};
 
@@ -35,15 +35,16 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (messages, inbox) = unbounded();
     let (queue, queued) = mpsc::channel::<QueuedDownload>();
 
-    let show_window = {
-        let messages = messages.clone();
-        move || send(&messages, Message::ShowWindow)
-    };
+    let (tray, paused) = mpsc::channel();
+
     thread::spawn({
-        let show_window = show_window.clone();
-        move || instance.watch(show_window)
+        let messages = messages.clone();
+        move || instance.watch(|| send(&messages, Message::ShowWindow))
     });
-    thread::spawn(|| tray::run(show_window, quit));
+    thread::spawn({
+        let messages = messages.clone();
+        move || tray::run(move |message| send(&messages, message), &paused, quit)
+    });
     thread::spawn({
         let messages = messages.clone();
         let folder = folder.clone();
@@ -65,7 +66,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // iced asks for a function it could call again, but calls it once
     let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
-    let start = Cell::new(Some((App::load(data, &folder, queue), tasks)));
+    let start = Cell::new(Some((App::load(data, &folder, queue, tray), tasks)));
     iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
         .title("YT Downloader")
         .theme(App::theme)
@@ -75,9 +76,9 @@ fn run() -> Result<(), Box<dyn Error>> {
 }
 
 fn watch(mut clipboard: Clipboard, messages: &UnboundedSender<Message>) -> Result<(), Box<dyn Error>> {
-    while let Some(text) = clipboard.next_text()? {
+    while let Some(CopiedText { text, copied }) = clipboard.next_text()? {
         if let Some(video_id) = link::video_id(&text) {
-            send(messages, Message::VideoLink(video_id));
+            send(messages, Message::VideoLink { video_id, copied });
         }
     }
     Ok(())

@@ -3,15 +3,22 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use iced::widget::{
     button, center, column, container, image, progress_bar, row, scrollable, space, text,
+    toggler,
 };
+use iced::futures::channel::oneshot;
 use iced::theme::{self, Theme};
 use iced::{Center, Element, Fill, Size, Task, window};
 
 use crate::downloads::{Download, Downloads, Id, State};
 use crate::engine::{Cancel, Event};
+use crate::watching::Watching;
+
+// a longer sleep would end late, because it does not count the time the computer is suspended
+const LONGEST_SLEEP: Duration = Duration::from_secs(5);
 
 /// A Download handed to the engine.
 #[derive(Debug)]
@@ -25,7 +32,12 @@ pub struct QueuedDownload {
 pub enum Message {
     ShowWindow,
     SystemTheme(theme::Mode),
-    VideoLink(String),
+    VideoLink { video_id: String, copied: Instant },
+    PauseFor(Duration),
+    PauseUntilResumed,
+    /// The time set for a pause has come.
+    PauseEnded(SystemTime),
+    Resume,
     Engine(Id, Event),
     Finished(Id, Result<PathBuf, String>),
     Cancel(Id),
@@ -37,6 +49,7 @@ pub enum Message {
 
 pub struct App {
     downloads: Downloads,
+    watching: Watching,
     queue: Sender<QueuedDownload>,
     window: Option<window::Id>,
     system_theme: theme::Mode,
@@ -44,10 +57,22 @@ pub struct App {
 
 impl App {
     /// Starts with the history found in the `data` folder. Downloads are sent to `queue`, unfinished
-    /// ones from the last run first.
-    pub fn load(data: PathBuf, folder: &Path, queue: Sender<QueuedDownload>) -> Self {
+    /// ones from the last run first. `tray` is told whether Watching is Paused.
+    pub fn load(
+        data: PathBuf,
+        folder: &Path,
+        queue: Sender<QueuedDownload>,
+        tray: Sender<bool>,
+    ) -> Self {
+        let watching = Watching::load(&data, tray);
         let downloads = Downloads::load(data, folder.to_owned());
-        let mut app = Self { downloads, queue, window: None, system_theme: theme::Mode::None };
+        let mut app = Self {
+            downloads,
+            watching,
+            queue,
+            window: None,
+            system_theme: theme::Mode::None,
+        };
         let unfinished: Vec<_> = app
             .downloads
             .in_display_order()
@@ -80,10 +105,20 @@ impl App {
             // iced also reports "none" whenever a window opens on Wayland, whatever the system uses
             Message::SystemTheme(theme::Mode::None) => {}
             Message::SystemTheme(mode) => self.system_theme = mode,
-            Message::VideoLink(video_id) => {
-                let id = self.downloads.add(video_id);
-                self.enqueue(id);
+            Message::VideoLink { video_id, copied } => {
+                if self.watching.reacts_to(copied) {
+                    let id = self.downloads.add(video_id);
+                    self.enqueue(id);
+                }
             }
+            Message::PauseFor(duration) => {
+                let end = SystemTime::now() + duration;
+                self.watching.pause_until(end);
+                return wait_until(end).map(move |()| Message::PauseEnded(end));
+            }
+            Message::PauseUntilResumed => self.watching.pause_until_resumed(),
+            Message::PauseEnded(end) => self.watching.end_pause(end),
+            Message::Resume => self.watching.resume(),
             Message::Engine(id, event) => self.downloads.update(id, event),
             Message::Finished(id, Ok(file)) => self.downloads.complete(id, file),
             Message::Finished(id, Err(reason)) => self.downloads.fail(id, reason),
@@ -144,11 +179,28 @@ impl App {
         } else {
             scrollable(column(rows).spacing(16).padding([0, 20])).width(Fill).height(Fill).into()
         };
-        column![container(text("Downloads").size(24)).padding([0, 20]), list]
+        let watching = toggler(!self.watching.is_paused())
+            .label("Watching")
+            .on_toggle(|on| if on { Message::Resume } else { Message::PauseUntilResumed });
+        let top = column![container(watching).id("watching"), text("Downloads").size(24)].spacing(16);
+        column![container(top).padding([0, 20]), list]
             .spacing(16)
             .padding([20, 0])
             .into()
     }
+}
+
+fn wait_until(end: SystemTime) -> Task<()> {
+    let (done, ended) = oneshot::channel();
+    thread::spawn(move || {
+        while let Ok(left) = end.duration_since(SystemTime::now())
+            && !left.is_zero()
+        {
+            thread::sleep(left.min(LONGEST_SLEEP));
+        }
+        let _ = done.send(());
+    });
+    Task::perform(ended, |_| ())
 }
 
 fn view_download(download: &Download) -> Element<'_, Message> {
