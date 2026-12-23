@@ -2,9 +2,12 @@
 # stands in for yt-dlp: "downloads" <id>.mp4 at once, or never finishes for ids starting with SLOW
 for url; do :; done
 id=${url#*watch?v=}
+echo "title Video $id"
+echo "size 100"
+echo "progress downloading 50"
 echo video > "$id.mp4"
 case $id in
   SLOW*) sleep 1000 & wait ;;
 esac
-echo "1920 1080"
-echo "$PWD/$id.mp4"
+echo "resolution 1920 1080"
+echo "file $PWD/$id.mp4"

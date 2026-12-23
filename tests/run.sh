@@ -13,7 +13,8 @@ done
 
 cargo_in_docker() {
   docker run --rm -u "$(id -u):$(id -g)" -v "$PWD:/app" -w /app \
-    -e HOME=/tmp -e CARGO_HOME=/app/target/cargo-home "yt-downloader-engine:$tag" cargo "$@"
+    -e HOME=/tmp -e PATH=/app/tests/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+    -e CARGO_HOME=/app/target/cargo-home "yt-downloader-engine:$tag" cargo "$@"
 }
 
 kde_session() {
@@ -32,7 +33,7 @@ kde_session() {
 cargo_in_docker build -q --release --bins --examples --tests
 pids=()
 [[ ${1:-kde} == kde ]] && { kde_session & pids+=($!); }
-[[ ${1:-cargo} == cargo ]] && { cargo_in_docker test -q --release --lib --test engine -- --include-ignored & pids+=($!); }
+[[ ${1:-cargo} == cargo ]] && { cargo_in_docker test -q --release --lib --test window --test engine -- --include-ignored & pids+=($!); }
 failed=0
 for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
 exit $failed
