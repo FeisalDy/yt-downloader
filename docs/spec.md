@@ -120,7 +120,10 @@ Each step must work before the next one starts.
 
 - Clipboard detection and the tray icon work in the KDE sandbox, but have not been tried on a real KDE machine or with links copied from a browser.
 - GNOME Wayland works in a sandbox without a screen, but has not been tried on a real machine.
-- Notification buttons work in the KDE sandbox, where the test has Plasma report the press. Real mouse clicks and Windows are untried (step 4).
+- Notification buttons work in the KDE sandbox, where the test has Plasma report the press. Real mouse clicks are untried.
+- On Windows, notifications reach the notification list, but GitHub's machines never show them, so their look and buttons are untried.
+- No video has been downloaded on Windows yet, because YouTube refuses GitHub's machines. The app, its yt-dlp and stopping them are tested there.
+- On Windows, the folder dialog, turning "Start with computer" off in Task Manager, a real login and scaled screens are untried.
 - The folder dialog is tested only against a stand-in portal.
 - The `.deb` is tested on Ubuntu 26.04 in a container, including what the desktop runs at login, but not with a real login.
 - Windows Smart App Control has no per-app exception and may block the unsigned app, yt-dlp or ffmpeg (step 6).
