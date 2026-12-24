@@ -29,13 +29,13 @@ as_user mkdir -p /home/user/.local/share/yt-downloader "/home/user/Downloads/YT 
 as_user cp /usr/share/applications/yt-downloader.desktop /home/user/.config/autostart
 data=/home/user/.local/share/yt-downloader
 echo '{"notify_finished": false}' > $data/settings.json
+echo '[{"video_id": "AAAAAAAAAAA", "title": "From before", "file": "/videos/old.mp4"}]' > $data/history.json
 echo video > "/home/user/Downloads/YT Downloader/kept.mp4"
 check "it upgrades" apt-get install -y -qq --no-install-recommends "$deb"
 check "the new version is installed" bash -c '[[ $(dpkg-query -W -f "\${Version}" yt-downloader) == $(dpkg-deb -f '$deb' Version) ]]'
-check "upgrading keeps the settings" grep -q '"notify_finished": false' $data/settings.json
 
-missing_libraries() { ! ldd $own/yt-downloader | grep "not found"; }
-check "every linked library is there" missing_libraries
+linked_libraries() { local out; out=$(ldd $own/yt-downloader) && ! grep "not found" <<<"$out"; }
+check "every linked library is there" linked_libraries
 for library in libX11.so.6 libX11-xcb.so.1 libXcursor.so.1 libXi.so.6 libxcb.so.1 libxkbcommon.so.0 \
   libxkbcommon-x11.so.0 libwayland-client.so.0; do
   check "$library is there" bash -c "ldconfig -p | grep -F '$library '"
@@ -43,7 +43,7 @@ done
 check "yt-dlp runs" as_user $own/yt-dlp --version
 check "Deno runs" as_user $own/deno --version
 check "ffmpeg runs" as_user ffmpeg -version
-for file in copyright deno.md yt-dlp-third-party.txt.gz; do
+for file in copyright deno.md v8.txt yt-dlp-third-party.txt.gz; do
   # the container leaves out documentation, so look into the package
   check "the package has $file" bash -c "dpkg-deb -c $deb | grep -F './usr/share/doc/yt-downloader/$file'"
 done
@@ -69,7 +69,13 @@ check "the desktop starts the app at login" started_at_login
 as_user Xvfb :5 -screen 0 1280x720x24 >/dev/null 2>&1 &
 eventually 20 test -S /tmp/.X11-unix/X5
 in_session() { as_user DISPLAY=:5 XDG_SESSION_TYPE=x11 "$@"; }
-in_session dbus-run-session -- /usr/bin/yt-downloader >/tmp/app.log 2>&1 &
+# these must not be used instead of the ones in the package
+mkdir /tmp/others
+for program in yt-dlp deno; do
+  printf '#!/bin/sh\ntouch /tmp/used-other-%s\nexit 1\n' $program > /tmp/others/$program
+done
+chmod 755 /tmp/others/*
+in_session PATH="/tmp/others:$PATH" dbus-run-session -- /usr/bin/yt-downloader >/tmp/app.log 2>&1 &
 running() { pgrep -u user -f '^/usr/bin/yt-downloader' >/dev/null; }
 window() { in_session xwininfo -root -tree 2>/dev/null | grep -q '"YT Downloader"'; }
 sleep 3
@@ -80,8 +86,13 @@ check "opening it again shows the window" eventually 20 window
 
 printf https://youtu.be/jNQXAC9IVRw | in_session xclip -selection clipboard >/dev/null 2>&1
 video() { compgen -G "/home/user/Downloads/YT Downloader/Me at the zoo*.mp4" >/dev/null; }
-check "a copied link becomes an MP4" eventually 120 video
+check "a copied Video Link becomes an MP4" eventually 120 video
 video || { tail -n 20 /tmp/app.log; cat $data/*.json; }
+check "no other yt-dlp or Deno was used" bash -c '! ls /tmp/used-other-*'
+in_history() { grep -q "$1" $data/history.json; }
+check "the new Download is in the history" eventually 20 in_history jNQXAC9IVRw
+check "upgrading keeps the history" in_history "From before"
+check "upgrading keeps the settings" grep -q '"notify_finished": false' $data/settings.json
 
 pkill -u user -f yt-downloader
 check "it uninstalls" apt-get remove -y -qq yt-downloader
@@ -89,6 +100,6 @@ gone() { [[ ! -e $own && ! -e /usr/bin/yt-downloader && ! -e /usr/share/applicat
 check "uninstalling removes the app" gone
 check "uninstalling keeps downloaded files" test -e "/home/user/Downloads/YT Downloader/kept.mp4"
 check "uninstalling keeps the settings" test -e $data/settings.json
-login
+check "the desktop looks for apps to start again" login
 check "the desktop no longer starts it at login" bash -c "! grep -rs yt-downloader /tmp/units"
 finish

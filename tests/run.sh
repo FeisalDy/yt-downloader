@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# builds the app and runs every test in docker: unit tests, the engine against YouTube, and
-# headless KDE, X11 and GNOME sessions, and the .deb on a clean Ubuntu, which ends up in target/deb
+# builds the app and target/deb/yt-downloader.deb, and runs every test in docker: unit tests, the
+# engine against YouTube, headless KDE, X11 and GNOME sessions, and the .deb on a clean Ubuntu
 # usage: tests/run.sh [cargo|kde|x11|gnome|deb]    runs only that part
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -58,7 +58,6 @@ gnome_session() {
 
 deb() {
   local out
-  in_docker packaging/build-deb.sh || return 1
   out=$(timeout 600 docker run --rm --init -v "$PWD:/app:ro" "yt-downloader-clean:$tag" /app/tests/deb/install_test.sh 2>&1) || true
   echo "$out"
   grep -q "^RESULT PASSED" <<<"$out"
@@ -74,6 +73,8 @@ desktops() {
 }
 
 in_docker cargo build -q --release --bins --examples --tests
+# not next to the desktops either, because compressing takes every processor
+[[ ${1:-deb} == deb ]] && in_docker packaging/build-deb.sh
 pids=()
 [[ ! ${1:-} =~ ^(cargo|deb)$ ]] && { desktops "$@" & pids+=($!); }
 [[ ${1:-cargo} == cargo ]] && { in_docker cargo test -q --release --lib --test window --test yt_dlp --test engine -- --include-ignored & pids+=($!); }

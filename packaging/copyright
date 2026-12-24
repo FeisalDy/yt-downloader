@@ -14,12 +14,15 @@ yt-dlp @YT_DLP@
 
   The source code can be downloaded at no charge:
     yt-dlp:         https://github.com/yt-dlp/yt-dlp/releases/download/@YT_DLP@/yt-dlp.tar.gz
-    its components: the versions listed in
+    its components: the addresses in yt-dlp-third-party.txt.gz; the versions of
+                    the Python packages are listed in
                     https://github.com/yt-dlp/yt-dlp/tree/@YT_DLP@/bundle
-                    from the addresses in yt-dlp-third-party.txt.gz
+  The yt-dlp project also provides the source code of the components on request:
+  maintainers@yt-dlp.org
 
 Deno @DENO@
-  MIT licence, in deno.md next to this file.
+  MIT licence, in deno.md next to this file. It contains the V8 engine, whose
+  licence is in v8.txt.
   Source code: https://github.com/denoland/deno/tree/v@DENO@
 
 ffmpeg is not part of this package. It is installed from Ubuntu, which provides
