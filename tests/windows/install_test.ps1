@@ -63,15 +63,15 @@ function Window-Shown { [Win]::FindWindow([NullString]::Value, 'YT Downloader') 
 # presses something with this name in any window, also in menus and notifications
 function Press($name) {
     $named = [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty, $name)
-    $enabled = [Windows.Automation.PropertyCondition]::new(
-        [Windows.Automation.AutomationElement]::IsInvokePatternAvailableProperty, $true)
-    $wanted = [Windows.Automation.AndCondition]::new($named, $enabled)
+    $invoke = [Windows.Automation.InvokePattern]::Pattern
+    # an item that opens another menu
+    $expand = [Windows.Automation.ExpandCollapsePattern]::Pattern
     $root = [Windows.Automation.AutomationElement]::RootElement
     foreach ($window in $root.FindAll('Children', [Windows.Automation.Condition]::TrueCondition)) {
-        $found = $window.FindFirst('Subtree', $wanted)
-        if ($found) {
-            $found.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
-            return $true
+        foreach ($found in $window.FindAll('Subtree', $named)) {
+            $patterns = $found.GetSupportedPatterns()
+            if ($expand -in $patterns) { $found.GetCurrentPattern($expand).Expand(); return $true }
+            if ($invoke -in $patterns) { $found.GetCurrentPattern($invoke).Invoke(); return $true }
         }
     }
     $false
@@ -92,6 +92,11 @@ Check 'an older version installs' { Install "$out\old\yt-downloader-setup.exe" }
 if ($failures) { exit 1 }
 
 New-Item -ItemType Directory -Force $data, $videos | Out-Null
+# notifications can be off on a server
+$settings = 'HKCU:\Software\Microsoft\Windows\CurrentVersion'
+New-Item -Force "$settings\PushNotifications", "$settings\Notifications\Settings" | Out-Null
+Set-ItemProperty "$settings\PushNotifications" ToastEnabled 1
+Set-ItemProperty "$settings\Notifications\Settings" NOC_GLOBAL_SETTING_TOASTS_ENABLED 1
 'video' | Set-Content "$videos\kept.mp4"
 '{"notify_finished": false}' | Set-Content "$data\settings.json"
 ConvertTo-Json -AsArray @{
