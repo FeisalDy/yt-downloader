@@ -1,5 +1,6 @@
 YT Downloader
   Copyright 2026 FeisalDy
+  MIT licence: https://github.com/FeisalDy/yt-downloader/blob/main/LICENSE
   https://github.com/FeisalDy/yt-downloader
 
 This installer also contains separate programs, unchanged, as their projects

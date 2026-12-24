@@ -3,6 +3,8 @@ on:
   pull_request:
     paths-ignore: ["docs/**", "**.md"]
   workflow_dispatch:
+  # release.yml publishes what this builds
+  workflow_call:
 permissions:
   contents: read
 # a newer push makes the run for the earlier one useless
