@@ -128,6 +128,8 @@ fn escape(text: &str) -> String {
         match c {
             '&' => escaped.push_str("&amp;"),
             '<' => escaped.push_str("&lt;"),
+            // needed after "]]"
+            '>' => escaped.push_str("&gt;"),
             '"' => escaped.push_str("&quot;"),
             // XML cannot hold these at all
             '\u{fffe}' | '\u{ffff}' => {}

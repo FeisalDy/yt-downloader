@@ -57,5 +57,5 @@ pub fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let new = file.with_extension("new");
     fs::write(&new, bytes)?;
-    fs::rename(&new, file)
+    retried(|| fs::rename(&new, file))
 }

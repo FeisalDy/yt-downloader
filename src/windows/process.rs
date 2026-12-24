@@ -1,11 +1,11 @@
-use std::fs;
-use std::io;
 use std::mem::size_of;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{self, Child, Command, Output, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::{env, fs, io};
 
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -19,15 +19,43 @@ use windows::Win32::System::JobObjects::{
 use windows::Win32::System::Threading::{
     CREATE_NO_WINDOW, CREATE_SUSPENDED, OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
 };
+use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Shell::SetCurrentProcessExplicitAppUserModelID;
 use windows::core::{Owned, PCWSTR};
 
 use super::{APP_ID, tray};
+use crate::storage;
 
 /// A program together with whatever it starts, so that all of it can be stopped at once.
 /// Windows also stops it when the last copy of this is gone, even if the app crashes.
 #[derive(Debug, Clone)]
-pub struct Group(Arc<OwnedHandle>);
+pub struct Group(Arc<Job>);
+
+#[derive(Debug)]
+struct Job {
+    handle: OwnedHandle,
+    /// yt-dlp unpacks itself into its temporary folder, and leaves that behind when it is stopped.
+    temporary: PathBuf,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        let _ = unsafe { TerminateJobObject(HANDLE(self.handle.as_raw_handle()), 1) };
+        let _ = storage::retried(|| fs::remove_dir_all(&self.temporary));
+    }
+}
+
+static STARTED: AtomicU32 = AtomicU32::new(0);
+
+fn temporary_folder() -> PathBuf {
+    env::temp_dir().join("yt-downloader")
+}
+
+/// Removes the temporary folders of programs that quitting stopped. Only for the one running copy
+/// of the app.
+pub fn remove_leftovers() {
+    let _ = fs::remove_dir_all(temporary_folder());
+}
 
 impl PartialEq for Group {
     fn eq(&self, other: &Self) -> bool {
@@ -39,7 +67,11 @@ impl Group {
     pub fn spawn(command: &mut Command) -> io::Result<(Child, Self)> {
         let group = Self::new()?;
         // suspended, so that it cannot start anything before it belongs to the group
-        let mut child = command.creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0).spawn()?;
+        let mut child = command
+            .env("TEMP", &group.0.temporary)
+            .env("TMP", &group.0.temporary)
+            .creation_flags((CREATE_NO_WINDOW | CREATE_SUSPENDED).0)
+            .spawn()?;
         let added = unsafe { AssignProcessToJobObject(group.handle(), HANDLE(child.as_raw_handle())) };
         if let Err(e) = added.and_then(|()| resume(child.id())) {
             let _ = child.kill();
@@ -53,11 +85,14 @@ impl Group {
     }
 
     fn new() -> io::Result<Self> {
+        let name = format!("{}-{}", process::id(), STARTED.fetch_add(1, Ordering::Relaxed));
+        let temporary = temporary_folder().join(name);
+        fs::create_dir_all(&temporary)?;
         let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         unsafe {
             let job = CreateJobObjectW(None, PCWSTR::null())?;
-            let group = Self(Arc::new(OwnedHandle::from_raw_handle(job.0)));
+            let group = Self(Arc::new(Job { handle: OwnedHandle::from_raw_handle(job.0), temporary }));
             SetInformationJobObject(
                 job,
                 JobObjectExtendedLimitInformation,
@@ -69,7 +104,7 @@ impl Group {
     }
 
     fn handle(&self) -> HANDLE {
-        HANDLE(self.0.as_raw_handle())
+        HANDLE(self.0.handle.as_raw_handle())
     }
 }
 
@@ -99,6 +134,8 @@ pub fn output(command: &mut Command) -> io::Result<Output> {
 
 /// Has to be called before anything else is started.
 pub fn prepare() {
+    // only works before the first window, and the ones of the clipboard and tray come before iced
+    let _ = unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
     // keeps the window and the shortcut together in the taskbar
     let _ = unsafe { SetCurrentProcessExplicitAppUserModelID(APP_ID) };
 }
@@ -109,8 +146,8 @@ pub fn quit() -> ! {
     process::exit(0)
 }
 
-/// Every program is executable on Windows, but a read-only one could not be updated.
-pub fn make_executable(program: &Path) -> io::Result<()> {
+/// Lets the owner run and replace the program, which on Windows only a read-only one prevents.
+pub fn make_updatable(program: &Path) -> io::Result<()> {
     let mut permissions = fs::metadata(program)?.permissions();
     #[allow(clippy::permissions_set_readonly_false)]
     permissions.set_readonly(false);
@@ -150,8 +187,11 @@ mod tests {
     #[test]
     fn it_all_stops_when_the_app_ends_without_stopping_it() {
         let (child, group) = spawn_nested();
+        let temporary = group.0.temporary.clone();
+        assert!(temporary.exists());
         drop(group);
         ends_soon(child);
+        assert!(!temporary.exists());
     }
 
     #[test]

@@ -105,6 +105,17 @@ $encoders = & "$app\ffmpeg.exe" -v error -encoders
 $decoders = & "$app\ffmpeg.exe" -v error -decoders
 foreach ($codec in 'aac', 'png', 'mjpeg') { Check "ffmpeg writes $codec" { $encoders -match " $codec " } }
 foreach ($codec in 'webp', 'opus', 'aac') { Check "ffmpeg reads $codec" { $decoders -match " $codec " } }
+# the title is made up, so this needs no internet
+$title = 'Who? A/B: "x" <1|2> *\ 日本語'
+$info = "$out\info.json"
+@{ id = 'x'; title = $title; ext = 'mp4'; url = 'http://localhost/x.mp4'; extractor = 'x'; extractor_key = 'X'
+    webpage_url = 'http://localhost' } | ConvertTo-Json | Set-Content $info
+[Console]::OutputEncoding = [Text.Encoding]::UTF8
+Check 'yt-dlp makes a title with reserved characters a valid name' {
+    $name = & "$app\yt-dlp.exe" --ignore-config --encoding utf-8 --load-info-json $info --print filename -o '_%(title).200B.%(ext)s'
+    New-Item "$out\$name" -Force | Out-Null
+    $name -like '_Who*日本語.mp4' -and (Test-Path -LiteralPath "$out\$name")
+}
 $env:PATH = $path
 Check 'the app needs no Visual C++ package' {
     [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$app\yt-downloader.exe")) -notmatch 'VCRUNTIME140'
@@ -139,7 +150,7 @@ Check 'a copied Video Link becomes a Download' { Eventually 20 { In-History 'jNQ
 
 Click-Tray $rightClick
 Check 'the tray menu can pause' { (Eventually 10 { Press 'Pause' }) -and (Eventually 10 { Press 'Until resumed' }) }
-Check 'pausing survives a restart' { Eventually 10 { Test-Path "$data\paused" } }
+Check 'pausing is remembered for the next start' { Eventually 10 { Test-Path "$data\paused" } }
 'https://youtu.be/CCCCCCCCCCC' | Set-Clipboard
 Start-Sleep 3
 Check 'a link copied while Paused is ignored' { -not (In-History 'CCCCCCCCCCC') }
@@ -152,6 +163,7 @@ Check 'the tray menu can quit' { (Eventually 10 { Press 'Quit' }) -and (Eventual
 Check 'quitting stops yt-dlp, Deno and ffmpeg' {
     Eventually 5 { -not (Running 'yt-dlp') -and -not (Running 'deno') -and -not (Running 'ffmpeg') }
 }
+Check 'the app sets its own temporary folder for yt-dlp' { Test-Path "$env:TEMP\yt-downloader" }
 Check 'quitting closes its notifications' { -not (Notifications) }
 Check 'upgrading keeps the history' { In-History 'From before' }
 Check 'upgrading keeps the settings' { (Get-Content -Raw "$data\settings.json") -match '"notify_finished": false' }

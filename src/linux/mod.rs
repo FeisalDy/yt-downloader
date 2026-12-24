@@ -1,7 +1,7 @@
 //! What the app needs from a Linux desktop. `src/windows` has the same for Windows.
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::os::unix::process::CommandExt;
 use std::thread;
 
 use iced::window;

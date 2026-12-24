@@ -1,9 +1,9 @@
 use std::fs::{self, Permissions};
+use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{self, Child, Command, Output};
-use std::io;
 
 use rustix::process::{Pid, Signal, kill_current_process_group, kill_process_group, setpgid};
 
@@ -43,6 +43,7 @@ pub fn quit() -> ! {
     process::exit(0)
 }
 
-pub fn make_executable(program: &Path) -> io::Result<()> {
+/// Lets the owner run and replace the program.
+pub fn make_updatable(program: &Path) -> io::Result<()> {
     fs::set_permissions(program, Permissions::from_mode(0o755))
 }

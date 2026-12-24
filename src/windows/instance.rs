@@ -5,6 +5,8 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, SetEvent, WaitFo
 use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
 use windows::core::{Owned, w};
 
+use super::process;
+
 /// Proof that this is the only running copy of the app for this user.
 pub struct Instance {
     started_again: Owned<HANDLE>,
@@ -22,6 +24,7 @@ impl Instance {
             let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
             let started_again = Owned::new(event);
             if !already_running {
+                process::remove_leftovers();
                 return Ok(Some(Self { started_again }));
             }
             // or Windows would open the window of the running copy behind the others

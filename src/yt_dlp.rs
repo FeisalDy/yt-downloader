@@ -107,7 +107,7 @@ impl YtDlp {
         fs::create_dir_all(staging)?;
         let program = staging.join(PROGRAM);
         fs::copy(&*self.current(), &program)?;
-        process::make_executable(&program)?;
+        process::make_updatable(&program)?;
 
         // yt-dlp compares the checksum of what it fetched itself
         run(&program, &["--ignore-config", "--update-to", "nightly"])?;

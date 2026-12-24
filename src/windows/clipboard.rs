@@ -87,8 +87,7 @@ fn watch(window: HWND, copies: &Sender<CopiedText>) {
         if unsafe { GetClipboardSequenceNumber() } == last {
             continue;
         }
-        let text = read(window);
-        last = unsafe { GetClipboardSequenceNumber() };
+        let text = read(window, &mut last);
         if let Some(text) = text
             && copies.send(CopiedText { text, copied }).is_err()
         {
@@ -97,7 +96,8 @@ fn watch(window: HWND, copies: &Sender<CopiedText>) {
     }
 }
 
-fn read(window: HWND) -> Option<String> {
+/// Sets `last` to the number of the copy that was read.
+fn read(window: HWND, last: &mut u32) -> Option<String> {
     let format = u32::from(CF_UNICODETEXT.0);
     unsafe { IsClipboardFormatAvailable(format) }.ok()?;
     let mut tries = 1;
@@ -110,6 +110,8 @@ fn read(window: HWND) -> Option<String> {
         thread::sleep(OPEN_RETRY_DELAY);
     }
     let text = unsafe { GetClipboardData(format) }.ok().and_then(|data| copy_text(HGLOBAL(data.0)));
+    // before closing it, or a copy made right after would be taken for this one
+    *last = unsafe { GetClipboardSequenceNumber() };
     let _ = unsafe { CloseClipboard() };
     text
 }

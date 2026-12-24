@@ -340,10 +340,11 @@ fn title_bytes(partial: &Path) -> usize {
 /// Whether Windows takes a file with this name for a device, whatever comes after the first dot.
 fn is_device(name: &str) -> bool {
     let name = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
-    let numbered = |port| {
-        name.strip_prefix(port).is_some_and(|n| matches!(n.chars().next(), Some('0'..='9' | '¹' | '²' | '³')) && n.chars().count() == 1)
-    };
-    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&name.as_str()) || numbered("COM") || numbered("LPT")
+    if let Some(port) = name.strip_prefix("COM").or_else(|| name.strip_prefix("LPT")) {
+        let mut number = port.chars();
+        return matches!((number.next(), number.next()), (Some('0'..='9' | '¹' | '²' | '³'), None));
+    }
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&name.as_str())
 }
 
 fn fetch(
@@ -531,9 +532,9 @@ impl<'a, F: FnMut(Event)> YtDlpOutput<'a, F> {
         let title = title.strip_prefix(NAME_PREFIX).unwrap_or(&title);
         let name = match format {
             Format::Video => format!("{title} [{}p]", self.resolution?),
-            Format::Audio if cfg!(windows) && is_device(title) => format!("{NAME_PREFIX}{title}"),
             Format::Audio => title.to_owned(),
         };
+        let name = if cfg!(windows) && is_device(&name) { format!("{NAME_PREFIX}{name}") } else { name };
         Some(Fetched { file, name })
     }
 }
@@ -585,9 +586,10 @@ fn publish(fetched: &Fetched, folder: &Path) -> io::Result<PathBuf> {
             n => format!("{name} ({n}).{extension}"),
         });
         // creating the file first claims the name; the rename then only replaces our own empty file
+        // closed right away, because Windows does not replace an open file
         match File::create_new(&target).map(drop) {
             Ok(()) => {
-                fs::rename(&fetched.file, &target).inspect_err(|_| {
+                storage::retried(|| fs::rename(&fetched.file, &target)).inspect_err(|_| {
                     let _ = fs::remove_file(&target);
                 })?;
                 return Ok(target);
@@ -678,6 +680,28 @@ mod tests {
             }
         });
         fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn a_title_that_starts_with_the_name_of_a_device_is_saved() {
+        let folder = std::env::temp_dir().join(format!("yt-downloader-device-{}", std::process::id()));
+        let partial = folder.join(".partial");
+        fs::create_dir_all(&partial).unwrap();
+        for (format, line, saved) in [
+            (Format::Video, "file _Aux. cable test.mp4", "Aux. cable test [1080p].mp4"),
+            (Format::Audio, "file _NUL.m4a", "NUL.m4a"),
+        ] {
+            let mut output = YtDlpOutput::new(&partial, |_| {});
+            output.read("resolution 1920 1080");
+            output.read(line);
+            let fetched = output.fetched(format).unwrap();
+            fs::write(&fetched.file, "video").unwrap();
+            let file = publish(&fetched, &folder).unwrap();
+            let prefix = if cfg!(windows) { NAME_PREFIX } else { "" };
+            assert_eq!(file, folder.join(format!("{prefix}{saved}")));
+            assert_eq!(fs::read_to_string(file).unwrap(), "video");
+        }
+        fs::remove_dir_all(folder).unwrap();
     }
 
     #[test]

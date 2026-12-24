@@ -101,7 +101,7 @@ Open, Pause (three options) or Resume, Quit.
 - **Start with computer on Linux:** an entry in the user's `autostart` folder and nothing in the app's own settings, because the desktop's settings can change it too. The desktop skips it once the app is uninstalled.
 - **Start with computer on Windows:** likewise nothing but a shortcut in the user's Startup folder. If the user turned it off in Windows, the app shows it as off.
 - **Quitting on Windows:** yt-dlp and what it starts run in a job object, which Windows ends together with the app, even if it crashes.
-- **File names on Windows:** yt-dlp replaces reserved characters with similar ones. Titles are shortened so that the whole path stays within 259 characters, and an audio title that is a device name, such as "NUL", gets a "_" in front.
+- **File names on Windows:** yt-dlp replaces reserved characters with similar ones. Titles are shortened so that the whole path stays within 259 characters, unless the download folder itself is nearly that long, and an audio title that is a device name, such as "NUL", gets a "_" in front.
 - **Windows installer:** made with Inno Setup, for one user, so it needs no administrator. It contains yt-dlp, Deno and an LGPL build of ffmpeg, and closes the running app before an upgrade.
 - **Packaging:** Windows installer and `.deb`, built by GitHub Actions, unsigned. New app versions are installed by hand.
 
