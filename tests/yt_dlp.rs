@@ -47,9 +47,11 @@ impl Setup {
 }
 
 fn write_stand_in(file: &Path, steps: &str) {
-    let examples = std::env::current_exe().unwrap().parent().unwrap().with_file_name("examples");
-    let program = examples.join(format!("stand_in_yt_dlp{}", std::env::consts::EXE_SUFFIX));
-    fs::copy(program, file).unwrap();
+    let name = format!("examples/stand_in_yt_dlp{}", std::env::consts::EXE_SUFFIX);
+    // how deep the tests are below that folder depends on the version of Cargo
+    let own = std::env::current_exe().unwrap();
+    let program = own.ancestors().map(|folder| folder.join(&name)).find(|program| program.is_file());
+    fs::copy(program.expect("the example stand_in_yt_dlp has to be built first"), file).unwrap();
     let mut file = OpenOptions::new().append(true).open(file).unwrap();
     write!(file, "what this stand-in does:{steps}").unwrap();
 }

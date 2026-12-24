@@ -10,10 +10,17 @@ $data = "$env:LOCALAPPDATA\yt-downloader"
 $videos = "$HOME\Downloads\YT Downloader"
 $startup = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup\YT Downloader.lnk"
 $menu = "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\YT Downloader.lnk"
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
 $failures = 0
+$starts = 0
 
 function Check($name, [scriptblock]$test) {
     try { $passed = & $test; $why = '' } catch { $passed = $false; $why = $_ }
+    if (-not $passed) {
+        $root = [Windows.Automation.AutomationElement]::RootElement
+        $windows = $root.FindAll('Children', [Windows.Automation.Condition]::TrueCondition)
+        $why = "$why  windows: $(($windows | ForEach-Object { "$($_.Current.ClassName) '$($_.Current.Name)'" }) -join ', ')"
+    }
     if ($passed) { Write-Host "PASS  $name" } else { Write-Host "FAIL  $name  $why"; $script:failures++ }
 }
 function Eventually($seconds, [scriptblock]$test) {
@@ -26,6 +33,10 @@ function Install($setup) {
     if (-not $process.WaitForExit(180000)) { $process.Kill(); throw 'the installer hangs' }
     if ($process.ExitCode) { Get-Content "$out\install.log" -Tail 30 | Out-Host }
     $process.ExitCode -eq 0
+}
+function Start-App {
+    $script:starts++
+    Start-Process "$app\yt-downloader.exe" -RedirectStandardError "$out\app-$starts.log"
 }
 function Installed-Version {
     (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' |
@@ -43,8 +54,7 @@ public static class Win {
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr window, uint message, IntPtr w, IntPtr l);
 }
 '@
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
-$tray = { [Win]::FindWindow('yt-downloader-tray', $null) }
+$tray = { [Win]::FindWindow('yt-downloader-tray', [NullString]::Value) }
 # the message the taskbar sends when the icon is clicked
 function Click-Tray($event) { [Win]::PostMessage((& $tray), 0x8000, 0, 0x10000 + $event) | Out-Null }
 $leftClick = 0x400
@@ -84,10 +94,10 @@ if ($failures) { exit 1 }
 New-Item -ItemType Directory -Force $data, $videos | Out-Null
 'video' | Set-Content "$videos\kept.mp4"
 '{"notify_finished": false}' | Set-Content "$data\settings.json"
-ConvertTo-Json @(@{
+ConvertTo-Json -AsArray @{
     video_id = 'AAAAAAAAAAA'; title = 'From before'; file = "$videos\kept.mp4"; quality = '720p'
-}) -AsArray | Set-Content "$data\history.json"
-Start-Process "$app\yt-downloader.exe"
+} | Set-Content "$data\history.json"
+Start-App
 Check 'the older version runs' { Eventually 20 { (& $tray) -ne 0 } }
 
 Check 'it upgrades while the app runs' { Install "$out\yt-downloader-setup.exe" }
@@ -125,7 +135,7 @@ foreach ($file in 'copyright.txt', 'deno.md', 'ffmpeg.txt', 'gpl-3.txt', 'v8.txt
 }
 
 'https://youtu.be/BBBBBBBBBBB' | Set-Clipboard
-Start-Process "$app\yt-downloader.exe"
+Start-App
 Check 'the app runs' { Eventually 20 { (& $tray) -ne 0 } }
 Start-Sleep 3
 Check 'it starts without a window' { -not (Window-Shown) }
@@ -133,6 +143,8 @@ Check 'a link copied before it started is ignored' { -not (In-History 'BBBBBBBBB
 Start-Process "$app\yt-downloader.exe" -Wait
 Check 'opening it again shows the window' { Eventually 20 { Window-Shown } }
 Check 'opening it again does not start a second one' { @(Get-Process yt-downloader).Count -eq 1 }
+# it is there a moment before the app can close it
+Start-Sleep 2
 [Win]::PostMessage([Win]::FindWindow([NullString]::Value, 'YT Downloader'), 0x10, 0, 0) | Out-Null
 Check 'the window closes' { Eventually 10 { -not (Window-Shown) } }
 Check 'it keeps running without the window' { Start-Sleep 1; Running }
@@ -170,7 +182,7 @@ Check 'upgrading keeps the settings' { (Get-Content -Raw "$data\settings.json") 
 
 # as the app does when it is set to start with the computer
 Copy-Item $menu $startup
-Start-Process "$app\yt-downloader.exe"
+Start-App
 Check 'it runs again' { Eventually 20 { (& $tray) -ne 0 } }
 Start-Process "$app\unins000.exe" '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait
 # the uninstaller continues in a copy of itself
@@ -181,5 +193,9 @@ Check 'it is no longer in the start menu' { -not (Test-Path $menu) }
 Check 'uninstalling keeps downloaded files' { Test-Path "$videos\kept.mp4" }
 Check 'uninstalling keeps the settings and history' { (Test-Path "$data\settings.json") -and (In-History 'From before') }
 
+if ($failures) {
+    Get-ChildItem "$out\app-*.log" | ForEach-Object { Write-Host "== $($_.Name)"; Get-Content $_ | Out-Host }
+    Get-Content "$data\history.json" -ErrorAction Ignore | Out-Host
+}
 Write-Host "RESULT $(if ($failures) { 'FAILED' } else { 'PASSED' }) ($failures failures)"
 exit $failures
