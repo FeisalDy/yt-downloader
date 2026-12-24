@@ -12,6 +12,9 @@ fn shipped() -> YtDlp {
     YtDlp::load(Path::new("/nonexistent"), yt_dlp::shipped())
 }
 
+/// Five seconds long, so that downloading it in 4K stays small.
+const SHORT_4K: &str = "I9JvDaciaFk";
+
 fn download(video_id: &str, folder: &Path) -> Result<PathBuf, String> {
     engine::download(&shipped(), video_id, folder, Format::Video, Quality::P1080, &Cancel::default(), |_| {})
 }
@@ -44,10 +47,10 @@ fn probe(file: &Path, stream: &str, entries: &str) -> String {
 #[ignore = "needs internet"]
 fn a_4k_video_is_saved_as_a_1080p_h264_mp4() {
     let folder = empty_folder("landscape");
-    let file = download("n5cW4FpGvhI", &folder).unwrap();
+    let file = download(SHORT_4K, &folder).unwrap();
 
     let name = file.file_name().unwrap().to_str().unwrap();
-    assert!(name.starts_with("Shanghai, China's MEGA City"), "{name}");
+    assert!(name.starts_with("8K Video Test 5 Seconds"), "{name}");
     assert!(name.ends_with(" [1080p].mp4"), "{name}");
     assert_eq!(names_in(&folder), [name]);
     assert_eq!(probe(&file, "v:0", "stream=codec_name,width,height"), "h264,1920,1080");
@@ -58,9 +61,9 @@ fn a_4k_video_is_saved_as_a_1080p_h264_mp4() {
 #[test]
 #[ignore = "needs internet"]
 fn quality_limits_or_raises_the_resolution() {
-    for (quality, name, size) in [(Quality::P720, "[720p].mp4", "1280,720"), (Quality::Best, "[2160p].mp4", "3840,2160")] {
+    for (quality, name, size) in [(Quality::P720, "[720p].mp4", "1280,720"), (Quality::Best, "[4320p].mp4", "7680,4320")] {
         let folder = empty_folder(name);
-        let file = engine::download(&shipped(), "n5cW4FpGvhI", &folder, Format::Video, quality, &Cancel::default(), |_| {}).unwrap();
+        let file = engine::download(&shipped(), SHORT_4K, &folder, Format::Video, quality, &Cancel::default(), |_| {}).unwrap();
 
         assert!(file.to_str().unwrap().ends_with(name), "{file:?}");
         assert_eq!(probe(&file, "v:0", "stream=width,height"), size);
@@ -166,7 +169,14 @@ fn a_failed_download_leaves_nothing_behind() {
 
 fn fails_with(video_id: &str, reason: &str) {
     let folder = empty_folder(video_id);
-    assert_eq!(download(video_id, &folder).unwrap_err(), reason);
+    // stops at the first byte: a video that is no longer refused can be gigabytes
+    let cancel = Cancel::default();
+    let result = engine::download(&shipped(), video_id, &folder, Format::Video, Quality::P1080, &cancel, |event| {
+        if let Event::Progress(_) = event {
+            cancel.cancel();
+        }
+    });
+    assert_eq!(result.unwrap_err(), reason);
     assert!(names_in(&folder).is_empty());
 }
 
@@ -197,8 +207,8 @@ fn an_age_restricted_video_that_youtube_hands_out_anyway_fails_too() {
 #[test]
 #[ignore = "needs internet"]
 fn a_live_video_fails_with_its_reason() {
-    // NBC News NOW, live around the clock
-    fails_with("wlAikcwiWX4", "Live and upcoming videos cannot be downloaded");
+    // Lofi Girl radio, live around the clock
+    fails_with("rFZHOHl-L8A", "Live and upcoming videos cannot be downloaded");
 }
 
 #[test]
