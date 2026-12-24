@@ -214,6 +214,10 @@ def start_tray_service_late():
 
 
 check("test window has focus", pump(window.isActiveWindow))
+no_wayland = subprocess.run([f"{BIN}/yt-downloader"], capture_output=True, text=True, timeout=10,
+                            env={k: v for k, v in os.environ.items() if not k.startswith("WAYLAND_")})
+check("without a Wayland session the app says it needs one",
+      no_wayland.stderr == "YT Downloader needs a Wayland session\n", no_wayland)
 start(start_tray_service_late)
 copy("https://youtu.be/FIRSTCOPY01")
 expect_saved("first link copied into an empty clipboard is saved", "FIRSTCOPY01")

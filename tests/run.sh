@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # builds the app and runs every test in docker: unit tests, the engine against YouTube, and
-# headless KDE, X11 and GNOME sessions
-# usage: tests/run.sh [cargo|kde|x11|gnome]    runs only that part
+# headless KDE and GNOME sessions
+# usage: tests/run.sh [cargo|kde|gnome]    runs only that part
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ ${1:-cargo} =~ ^(cargo|kde|x11|gnome)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
+[[ ${1:-cargo} =~ ^(cargo|kde|gnome)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
 
 tag=$(sha256sum tests/Dockerfile | cut -c1-12)
 for target in engine kde gnome; do
@@ -36,15 +36,6 @@ kde_session() {
   '
 }
 
-x11_session() {
-  # kwin only gives Xwayland a place to show its screen
-  session kde '
-    export XDG_CURRENT_DESKTOP= XDG_SESSION_TYPE=x11
-    KWIN_COMPOSE=Q dbus-run-session -- kwin_wayland --virtual --no-lockscreen --exit-with-session /app/tests/x11/session.sh 2>/tmp/kwin.log
-    tail -n 15 /tmp/kwin.log | sed "s/^/kwin: /"
-  '
-}
-
 gnome_session() {
   session gnome 'dbus-run-session -- /app/tests/gnome/session.sh'
 }
@@ -52,7 +43,7 @@ gnome_session() {
 # one after another, because they start too slowly for the tests when they share the processor
 desktops() {
   local failed=0
-  for desktop in kde x11 gnome; do
+  for desktop in kde gnome; do
     [[ ${1:-$desktop} != "$desktop" ]] || "${desktop}_session" || failed=1
   done
   return $failed
