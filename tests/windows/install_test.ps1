@@ -94,7 +94,9 @@ if ($failures) { exit 1 }
 New-Item -ItemType Directory -Force $data, $videos | Out-Null
 # notifications can be off on a server
 $settings = 'HKCU:\Software\Microsoft\Windows\CurrentVersion'
-New-Item -Force "$settings\PushNotifications", "$settings\Notifications\Settings" | Out-Null
+foreach ($key in "$settings\PushNotifications", "$settings\Notifications\Settings") {
+    if (-not (Test-Path $key)) { New-Item -Force $key | Out-Null }
+}
 Set-ItemProperty "$settings\PushNotifications" ToastEnabled 1
 Set-ItemProperty "$settings\Notifications\Settings" NOC_GLOBAL_SETTING_TOASTS_ENABLED 1
 'video' | Set-Content "$videos\kept.mp4"
