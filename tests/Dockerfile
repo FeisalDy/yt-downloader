@@ -23,6 +23,15 @@ RUN echo "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a  /usr
  && chmod 755 /usr/local/bin/yt-dlp && unzip -q /tmp/deno.zip -d /usr/local/bin \
  && deno --version | grep -q "^v8 $V8-"
 
+# only checks that the code for Windows compiles; GitHub builds and tests it
+FROM ubuntu:26.04 AS windows
+RUN apt-get update -qq \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+      rustup gcc libc6-dev gcc-mingw-w64-x86-64-win32 ca-certificates >/dev/null
+ENV RUSTUP_HOME=/opt/rustup
+RUN rustup toolchain install 1.93.1 --profile minimal --target x86_64-pc-windows-gnu \
+ && rustup default 1.93.1
+
 FROM ubuntu:26.04 AS kde
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \

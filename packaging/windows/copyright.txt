@@ -1,0 +1,35 @@
+YT Downloader
+  Copyright 2026 FeisalDy
+  https://github.com/FeisalDy/yt-downloader
+
+This installer also contains separate programs, unchanged, as their projects
+released them. The licences named below are in the same folder as this file.
+
+yt-dlp @YT_DLP@
+  yt-dlp itself is in the public domain (Unlicense). This build of it also
+  contains other components. Some of them are under the GNU General Public
+  License, so the program as a whole is under version 3 or later of it, which is
+  in gpl-3.txt. The licence of each component, and where it comes from, is in
+  yt-dlp-third-party.txt.
+
+  The source code can be downloaded at no charge:
+    yt-dlp:         https://github.com/yt-dlp/yt-dlp/releases/download/@YT_DLP@/yt-dlp.tar.gz
+    its components: the addresses in yt-dlp-third-party.txt; the versions of
+                    the Python packages are listed in
+                    https://github.com/yt-dlp/yt-dlp/tree/@YT_DLP@/bundle
+  The yt-dlp project also provides the source code of the components on request:
+  maintainers@yt-dlp.org
+
+Deno @DENO@
+  MIT licence, in deno.md. It contains the V8 engine, whose licence is in v8.txt.
+  Source code: https://github.com/denoland/deno/tree/v@DENO@
+
+ffmpeg @FFMPEG@
+  GNU Lesser General Public License, version 3 or later, in ffmpeg.txt. It adds
+  permissions to the GNU General Public License, which is in gpl-3.txt. Its
+  libraries are the separate .dll files, which can be replaced by other builds.
+
+  The source code can be downloaded at no charge:
+    ffmpeg:         https://github.com/FFmpeg/FFmpeg/tree/@FFMPEG_COMMIT@
+    its components: listed, with their sources and how they were built, in
+                    https://github.com/BtbN/FFmpeg-Builds/tree/@FFMPEG_BUILD@

@@ -7,7 +7,7 @@ A personal desktop app that sits in the tray and downloads any YouTube video who
 | Platform | v1 status |
 |---|---|
 | KDE Wayland | Primary, built and tested first |
-| Windows | Target, but untested until we know what Smart App Control blocks |
+| Windows | Built and tested on GitHub's machines, but untested on a real one until we know what Smart App Control blocks |
 | GNOME Wayland | Limited: the clipboard is checked only when the window is opened |
 
 ## Behaviour
@@ -93,10 +93,16 @@ Open, Pause (three options) or Resume, Quit.
 - **Clipboard on KDE Wayland:** the `ext-data-control-v1` protocol, which reports changes without window focus.
 - **Clipboard on GNOME Wayland:** read through the window once it has the focus. This applies to every Wayland desktop without a data control protocol, not to GNOME by name.
 - **Folder dialog on Linux:** the desktop's own, through its portal (`org.freedesktop.portal.FileChooser`), so the `.deb` has to depend on `xdg-desktop-portal`.
+- **Clipboard on Windows:** a hidden window that Windows tells about every copy (`AddClipboardFormatListener`).
+- **Folder dialog, tray and notifications on Windows:** Windows' own, through Microsoft's `windows` crate. Notifications only appear for an app with a Start menu shortcut that has its id, which the installer makes.
 - **Tray on Linux:** StatusNotifierItem through `ksni`, avoiding GTK. Registration retries, because at login KDE's tray service may not be ready yet.
 - **Engine:** yt-dlp, run only while downloading or updating it, with ffmpeg and Deno. The `.deb` contains yt-dlp and Deno, which take precedence over any others on the computer, and depends on Ubuntu's ffmpeg, so that Ubuntu provides its security updates and source code.
 - **yt-dlp updates:** checked daily on the nightly channel. The updatable copy lives in the user's data folder, since the install folder may be read-only. Each version gets its own folder there, because a running yt-dlp keeps reading its own file. An update is used once it starts and reports its version; a failed one keeps the working version. If the copy no longer runs when the app starts, the shipped version is used again. A check that fails, for example offline, is repeated hourly without telling the user.
 - **Start with computer on Linux:** an entry in the user's `autostart` folder and nothing in the app's own settings, because the desktop's settings can change it too. The desktop skips it once the app is uninstalled.
+- **Start with computer on Windows:** likewise nothing but a shortcut in the user's Startup folder. If the user turned it off in Windows, the app shows it as off.
+- **Quitting on Windows:** yt-dlp and what it starts run in a job object, which Windows ends together with the app, even if it crashes.
+- **File names on Windows:** yt-dlp replaces reserved characters with similar ones. Titles are shortened so that the whole path stays within 259 characters, and an audio title that is a device name, such as "NUL", gets a "_" in front.
+- **Windows installer:** made with Inno Setup, for one user, so it needs no administrator. It contains yt-dlp, Deno and an LGPL build of ffmpeg, and closes the running app before an upgrade.
 - **Packaging:** Windows installer and `.deb`, built by GitHub Actions, unsigned. New app versions are installed by hand.
 
 ## Build order

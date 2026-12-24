@@ -26,3 +26,17 @@ jobs:
           name: yt-downloader-deb
           path: target/deb/yt-downloader.deb
           if-no-files-found: error
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      # youtube refuses the machines of github, so the tests that need it are left out
+      - run: cargo test --release --lib --test window --test yt_dlp --test engine --example stand_in_yt_dlp
+      - run: packaging/windows/build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yt-downloader-windows
+          path: target/windows-installer/yt-downloader-setup.exe
+          if-no-files-found: error
+      - run: tests/windows/install_test.ps1

@@ -1,22 +1,24 @@
+// or Windows would open a console next to the app
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 use std::cell::Cell;
 use std::error::Error;
 use std::sync::{Arc, mpsc};
-use std::{process, thread};
+use std::thread;
 
 use iced::{Event, Subscription, Task, event, system, window};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
-use rustix::process::{Signal, kill_current_process_group, setpgid};
 use yt_downloader::app::{App, Message, StartedDownload};
-use yt_downloader::autostart::Autostart;
-use yt_downloader::clipboard::{Clipboard, CopiedText};
-use yt_downloader::instance::Instance;
+use yt_downloader::platform::autostart::Autostart;
+use yt_downloader::platform::clipboard::Clipboard;
+use yt_downloader::platform::instance::Instance;
+use yt_downloader::platform::{notifications, process, tray};
+use yt_downloader::watching::CopiedText;
 use yt_downloader::yt_dlp::{self, YtDlp};
-use yt_downloader::{engine, link, notifications, tray};
+use yt_downloader::{engine, link};
 
 fn main() {
-    // our own process group, so that quitting also stops whatever we started
-    // fails only if we already lead a session, and then the group is ours anyway
-    let _ = setpgid(None, None);
+    process::prepare();
 
     if let Err(e) = run() {
         eprintln!("{e}");
@@ -32,7 +34,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .or_else(|| dirs::home_dir().map(|home| home.join("Downloads")))
         .ok_or("cannot find the home folder")?
         .join("YT Downloader");
-    let data = dirs::data_dir().ok_or("cannot find the data folder")?.join("yt-downloader");
+    let data = dirs::data_local_dir().ok_or("cannot find the data folder")?.join("yt-downloader");
     let autostart = Autostart::new(&dirs::config_dir().ok_or("cannot find the settings folder")?);
     let clipboard = Clipboard::connect()?;
     let yt_dlp = Arc::new(YtDlp::load(&data, yt_dlp::shipped()));
@@ -123,6 +125,5 @@ fn send(messages: &UnboundedSender<Message>, message: Message) {
 fn quit() {
     engine::stop_for_quit();
     notifications::close_for_quit();
-    let _ = kill_current_process_group(Signal::TERM);
-    process::exit(0);
+    process::quit();
 }

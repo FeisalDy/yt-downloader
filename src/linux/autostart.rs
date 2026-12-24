@@ -4,7 +4,7 @@ use std::{fs, io};
 use crate::storage;
 
 // the same as in the application menu; the desktop skips it once the app is uninstalled
-const ENTRY: &str = include_str!("../packaging/yt-downloader.desktop");
+const ENTRY: &str = include_str!("../../packaging/yt-downloader.desktop");
 // how desktops turn an entry off without removing it
 const TURNED_OFF: [&str; 2] = ["Hidden=true", "X-GNOME-Autostart-enabled=false"];
 

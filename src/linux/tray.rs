@@ -5,7 +5,7 @@ use std::time::Duration;
 use ksni::blocking::TrayMethods;
 use ksni::menu::{StandardItem, SubMenu};
 
-use crate::app::Message;
+use crate::app::{Message, PAUSES};
 
 struct Tray<F> {
     send: F,
@@ -43,11 +43,7 @@ impl<F: Fn(Message) + Send + 'static> ksni::Tray for Tray<F> {
         } else {
             SubMenu {
                 label: "Pause".into(),
-                submenu: vec![
-                    Self::item("15 minutes", Message::PauseFor(Duration::from_secs(15 * 60))),
-                    Self::item("1 hour", Message::PauseFor(Duration::from_secs(60 * 60))),
-                    Self::item("Until resumed", Message::PauseUntilResumed),
-                ],
+                submenu: PAUSES.iter().map(|(label, message)| Self::item(label, message.clone())).collect(),
                 ..Default::default()
             }
             .into()

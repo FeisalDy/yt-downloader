@@ -1,6 +1,6 @@
 //! Updates stand-ins for yt-dlp. The real one is updated in tests/engine.rs.
-use std::fs::{self, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -20,20 +20,24 @@ struct Setup {
 }
 
 impl Setup {
-    /// The shipped version is 2026.01.01, in a read-only folder. Updating it runs `update`, a shell script.
-    fn new(name: &str, update: &str) -> Self {
+    /// The shipped version is read-only, also its folder. `steps` are its version and what each
+    /// update turns it into, separated by commas. See examples/stand_in_yt_dlp.rs.
+    fn new(name: &str, steps: &str) -> Self {
         let alone = ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner);
         let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("yt-dlp").join(name);
         let install = root.join("install");
         if install.exists() {
-            fs::set_permissions(&install, Permissions::from_mode(0o755)).unwrap();
+            set_read_only(&install, false);
+            for file in fs::read_dir(&install).unwrap() {
+                set_read_only(&file.unwrap().path(), false);
+            }
             fs::remove_dir_all(&root).unwrap();
         }
         fs::create_dir_all(&install).unwrap();
-        let shipped = install.join("yt-dlp");
-        fs::write(&shipped, script("2026.01.01", update)).unwrap();
-        fs::set_permissions(&shipped, Permissions::from_mode(0o555)).unwrap();
-        fs::set_permissions(&install, Permissions::from_mode(0o555)).unwrap();
+        let shipped = install.join("yt-dlp.exe");
+        write_stand_in(&shipped, steps);
+        set_read_only(&shipped, true);
+        set_read_only(&install, true);
         Self { data: root.join("data"), shipped, _alone: alone }
     }
 
@@ -42,14 +46,19 @@ impl Setup {
     }
 }
 
-fn script(version: &str, update: &str) -> String {
-    format!("#!/bin/sh\ncase \"$*\" in\n*--version*) echo {version} ;;\n*'--update-to nightly'*) {update} ;;\nesac\n")
+fn write_stand_in(file: &Path, steps: &str) {
+    let examples = std::env::current_exe().unwrap().parent().unwrap().with_file_name("examples");
+    let program = examples.join(format!("stand_in_yt_dlp{}", std::env::consts::EXE_SUFFIX));
+    fs::copy(program, file).unwrap();
+    let mut file = OpenOptions::new().append(true).open(file).unwrap();
+    write!(file, "what this stand-in does:{steps}").unwrap();
 }
 
-/// An update that replaces the file with `version`, which can itself be updated by `then`.
-fn becomes(version: &str, then: &str) -> String {
-    // each script contains the next, so each needs its own end marker
-    format!("cat > \"$0\" <<'END {version}'\n{}END {version}\n", script(version, then))
+#[allow(clippy::permissions_set_readonly_false)]
+fn set_read_only(path: &Path, read_only: bool) {
+    let mut permissions = fs::metadata(path).unwrap().permissions();
+    permissions.set_readonly(read_only);
+    fs::set_permissions(path, permissions).unwrap();
 }
 
 fn version(program: &Path) -> String {
@@ -63,7 +72,7 @@ fn now() -> SystemTime {
 
 #[test]
 fn an_update_is_used_now_and_after_a_restart_without_touching_the_install_folder() {
-    let setup = Setup::new("used", &becomes("2026.02.02", "exit 1"));
+    let setup = Setup::new("used", "2026.01.01,2026.02.02");
     let yt_dlp = setup.load();
     assert_eq!(version(&yt_dlp.current()), "2026.01.01");
 
@@ -76,7 +85,7 @@ fn an_update_is_used_now_and_after_a_restart_without_touching_the_install_folder
 
 #[test]
 fn it_is_checked_once_a_day_also_across_restarts() {
-    let setup = Setup::new("daily", &becomes("2026.02.02", &becomes("2026.03.03", "exit 1")));
+    let setup = Setup::new("daily", "2026.01.01,2026.02.02,2026.03.03");
     let start = now();
     setup.load().update_if_due(start);
 
@@ -89,16 +98,14 @@ fn it_is_checked_once_a_day_also_across_restarts() {
 
 #[test]
 fn a_check_that_fails_keeps_the_version_and_is_repeated_without_waiting_a_day() {
-    let setup = Setup::new("offline", "exit 100");
+    let setup = Setup::new("offline", "2026.01.01,fails");
     let yt_dlp = setup.load();
     yt_dlp.update_if_due(now());
     assert_eq!(version(&yt_dlp.current()), "2026.01.01");
 
-    let online = Setup { shipped: setup.shipped.with_file_name("online"), ..setup };
-    let install = online.shipped.parent().unwrap();
-    fs::set_permissions(install, Permissions::from_mode(0o755)).unwrap();
-    fs::write(&online.shipped, script("2026.01.01", &becomes("2026.02.02", "exit 1"))).unwrap();
-    fs::set_permissions(&online.shipped, Permissions::from_mode(0o755)).unwrap();
+    let online = Setup { shipped: setup.shipped.with_file_name("online.exe"), ..setup };
+    set_read_only(online.shipped.parent().unwrap(), false);
+    write_stand_in(&online.shipped, "2026.01.01,2026.02.02");
     let yt_dlp = online.load();
     yt_dlp.update_if_due(now());
     assert_eq!(version(&yt_dlp.current()), "2026.02.02");
@@ -106,8 +113,8 @@ fn a_check_that_fails_keeps_the_version_and_is_repeated_without_waiting_a_day() 
 
 #[test]
 fn a_broken_update_leaves_the_previous_version_in_use() {
-    for (name, broken) in [("crashes", "echo 'exit 1' > \"$0\""), ("empty", ": > \"$0\""), ("gone", "rm \"$0\"")] {
-        let setup = Setup::new(name, &becomes("2026.02.02", broken));
+    for name in ["crashes", "empty", "gone"] {
+        let setup = Setup::new(name, &format!("2026.01.01,2026.02.02,{name}"));
         let yt_dlp = setup.load();
         yt_dlp.update_if_due(now());
         yt_dlp.update_if_due(now() + 25 * HOUR);
@@ -119,9 +126,7 @@ fn a_broken_update_leaves_the_previous_version_in_use() {
 
 #[test]
 fn a_version_stays_while_a_download_uses_it_and_is_removed_after() {
-    let third = becomes("2026.04.04", "exit 1");
-    let second = becomes("2026.03.03", &third);
-    let setup = Setup::new("in-use", &becomes("2026.02.02", &second));
+    let setup = Setup::new("in-use", "2026.01.01,2026.02.02,2026.03.03,2026.04.04");
     let yt_dlp = setup.load();
     yt_dlp.update_if_due(now());
     let in_use = yt_dlp.current();
@@ -139,7 +144,7 @@ fn a_version_stays_while_a_download_uses_it_and_is_removed_after() {
 
 #[test]
 fn a_copy_that_got_damaged_is_replaced_by_the_shipped_version_which_can_update_again() {
-    let setup = Setup::new("damaged", &becomes("2026.02.02", "exit 1"));
+    let setup = Setup::new("damaged", "2026.01.01,2026.02.02");
     let yt_dlp = setup.load();
     yt_dlp.update_if_due(now());
     yt_dlp.discard_if_broken();

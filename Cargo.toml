@@ -8,15 +8,39 @@ publish = false
 dirs = "6"
 iced = { version = "=0.14.0", default-features = false, features = ["advanced-shaping", "crisp", "image-without-codecs", "linux-theme-detection", "thread-pool", "tiny-skia", "wayland"] }
 image = { version = "0.25", default-features = false, features = ["png"] }
-ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
-rustix = { version = "1", features = ["process"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 url = "2"
+
+[target.'cfg(not(windows))'.dependencies]
+ksni = { version = "0.3.9", default-features = false, features = ["async-io", "blocking"] }
+rustix = { version = "1", features = ["process"] }
 wl-clipboard-rs = "0.9.5"
 zbus = { version = "5", default-features = false, features = ["async-io", "blocking-api"] }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = [
+    "Data_Xml_Dom",
+    "Foundation",
+    "UI_Notifications",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+] }
+
 [dev-dependencies]
 iced_test = "=0.14.0"
+
+[target.'cfg(not(windows))'.dev-dependencies]
 wayland-client = "0.31"
 wayland-protocols-plasma = { version = "0.3", features = ["client"] }

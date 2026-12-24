@@ -1,7 +1,5 @@
 use std::collections::HashMap;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::mpsc::Sender;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -14,12 +12,12 @@ use iced::futures::channel::oneshot;
 use iced::theme::{self, Theme};
 use iced::{Center, Element, Fill, Size, Task, clipboard, window};
 
-use crate::autostart::Autostart;
 use crate::downloads::{Download, Downloads, Id, State};
 use crate::engine::{Cancel, Event, Format, Quality};
-use crate::folder_dialog;
 use crate::link;
 use crate::notifications::{About, Notification};
+use crate::platform::autostart::Autostart;
+use crate::platform::{self, folder_dialog};
 use crate::settings::{DOWNLOADS_AT_ONCE, Settings};
 use crate::watching::Watching;
 
@@ -27,6 +25,13 @@ use crate::watching::Watching;
 const LONGEST_SLEEP: Duration = Duration::from_secs(5);
 const CLIPBOARD_TRIES: u32 = 10;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// The ways to pause in the tray menu.
+pub const PAUSES: [(&str, Message); 3] = [
+    ("15 minutes", Message::PauseFor(Duration::from_secs(15 * 60))),
+    ("1 hour", Message::PauseFor(Duration::from_secs(60 * 60))),
+    ("Until resumed", Message::PauseUntilResumed),
+];
 
 /// A Download handed to the engine.
 #[derive(Debug)]
@@ -262,12 +267,12 @@ impl App {
             }
             Message::OpenFile(id) => {
                 if let Some(file) = self.file(id) {
-                    open(file);
+                    platform::open(file);
                 }
             }
             Message::OpenFolder(id) => {
                 if let Some(folder) = self.file(id).and_then(Path::parent) {
-                    open(folder);
+                    platform::open(folder);
                 }
             }
             Message::Remove(id) => {
@@ -364,10 +369,8 @@ impl App {
         let (id, opened) = window::open(window::Settings {
             size: Size::new(800.0, 600.0),
             min_size: Some(Size::new(560.0, 300.0)),
-            platform_specific: window::settings::PlatformSpecific {
-                application_id: "yt-downloader".into(),
-                ..Default::default()
-            },
+            icon: platform::window_icon(),
+            platform_specific: platform::window_settings(),
             ..Default::default()
         });
         if !self.sees_copies {
@@ -537,20 +540,4 @@ fn view_download(download: &Download) -> Element<'_, Message> {
         .spacing(16)
         .align_y(Center)
         .into()
-}
-
-/// Opens a file or folder in the user's default app.
-fn open(path: &Path) {
-    let spawned = Command::new("xdg-open")
-        .arg(path)
-        .stdin(Stdio::null())
-        // quitting stops our process group, which must not close the user's video player
-        .process_group(0)
-        .spawn();
-    match spawned {
-        Ok(mut child) => {
-            thread::spawn(move || child.wait());
-        }
-        Err(e) => eprintln!("cannot open {}: {e}", path.display()),
-    }
 }
