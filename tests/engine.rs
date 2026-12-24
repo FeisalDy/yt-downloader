@@ -146,7 +146,7 @@ fn audio_left_half_converted_by_quitting_is_not_taken_for_finished() {
     fs::create_dir_all(&partial).unwrap();
     let made = Command::new("ffmpeg")
         .args(["-v", "error", "-f", "lavfi", "-i", "sine", "-t", "1", "-c:a", "aac"])
-        .arg(partial.join("Me at the zoo.m4a"))
+        .arg(partial.join("_Me at the zoo.m4a"))
         .status()
         .unwrap();
     assert!(made.success());

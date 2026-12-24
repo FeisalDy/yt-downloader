@@ -1,8 +1,27 @@
 use std::path::Path;
-use std::{fs, io};
+use std::time::Duration;
+use std::{fs, io, thread};
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+const TRIES: u32 = 20;
+const RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Windows refuses to change a file or folder for as long as a program that is just ending, or a
+/// virus scanner, still has it open.
+pub fn retried<T>(change: impl Fn() -> io::Result<T>) -> io::Result<T> {
+    let mut tries = 1;
+    loop {
+        match change() {
+            Err(e) if cfg!(windows) && tries < TRIES && e.kind() != io::ErrorKind::NotFound => {
+                tries += 1;
+                thread::sleep(RETRY_DELAY);
+            }
+            result => return result,
+        }
+    }
+}
 
 /// Reads a JSON file, or gives the default if it is missing or damaged. A damaged file is kept aside.
 pub fn read<T: DeserializeOwned + Default>(file: &Path) -> T {
@@ -38,5 +57,5 @@ pub fn write(file: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     let new = file.with_extension("new");
     fs::write(&new, bytes)?;
-    fs::rename(&new, file)
+    retried(|| fs::rename(&new, file))
 }

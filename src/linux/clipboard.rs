@@ -8,17 +8,13 @@ use std::time::{Duration, Instant};
 use wl_clipboard_rs::paste::{self, Seat, get_mime_types};
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
 
+use crate::watching::CopiedText;
+
 const TEXT_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 const MAX_LINK_BYTES: u64 = 4096;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
 // klipper marks old text this way when it puts it back after the app that owned it closed
 const PUT_BACK_BY_KLIPPER: &str = "application/x-kde-onlyReplaceEmpty";
-
-pub struct CopiedText {
-    pub text: String,
-    /// Reading the text can take a while, so this is earlier than when it is reported.
-    pub copied: Instant,
-}
 
 /// Reports text copied after `connect`, whichever app has focus.
 pub struct Clipboard(Watcher);

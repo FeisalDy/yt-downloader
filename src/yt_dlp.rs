@@ -1,6 +1,5 @@
 use std::ffi::OsString;
-use std::fs::{self, File, Permissions};
-use std::os::unix::fs::PermissionsExt;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -9,12 +8,14 @@ use std::{env, io, thread};
 
 use serde::{Deserialize, Serialize};
 
+use crate::platform::process;
 use crate::storage;
 
 const BETWEEN_CHECKS: Duration = Duration::from_secs(24 * 60 * 60);
 // a check that failed, for example offline, is repeated after this
 const BETWEEN_TRIES: Duration = Duration::from_secs(60 * 60);
-const PROGRAM: &str = "yt-dlp";
+const FOLDER: &str = "yt-dlp";
+const PROGRAM: &str = if cfg!(windows) { "yt-dlp.exe" } else { "yt-dlp" };
 
 /// The yt-dlp that Downloads run: the one that came with the app, until an update succeeds.
 ///
@@ -36,7 +37,7 @@ impl YtDlp {
     /// Finds the updated copy in the `data` folder. Has to be called before any Download starts,
     /// because it removes older copies.
     pub fn load(data: &Path, shipped: PathBuf) -> Self {
-        let folder = data.join(PROGRAM);
+        let folder = data.join(FOLDER);
         let mut versions: Vec<_> = fs::read_dir(&folder)
             .into_iter()
             .flatten()
@@ -106,7 +107,7 @@ impl YtDlp {
         fs::create_dir_all(staging)?;
         let program = staging.join(PROGRAM);
         fs::copy(&*self.current(), &program)?;
-        fs::set_permissions(&program, Permissions::from_mode(0o755))?;
+        process::make_updatable(&program)?;
 
         // yt-dlp compares the checksum of what it fetched itself
         run(&program, &["--ignore-config", "--update-to", "nightly"])?;
@@ -125,8 +126,11 @@ impl YtDlp {
             return Ok(());
         }
         // or a power cut could leave an empty file under the final name
-        File::open(&program)?.sync_all()?;
-        fs::rename(staging, folder)?;
+        // Windows only does this for a file that is open for writing, but Linux would then refuse to run it
+        OpenOptions::new().read(true).write(cfg!(windows)).open(&program)?.sync_all()?;
+        // on Windows yt-dlp leaves the version it replaced
+        let _ = fs::remove_file(staging.join(format!("{PROGRAM}.old")));
+        storage::retried(|| fs::rename(staging, &folder))?;
         updated.push(installed);
         remove_unused(&mut updated);
         Ok(())
@@ -171,9 +175,9 @@ fn is_version(text: &str) -> bool {
     text.starts_with(|c: char| c.is_ascii_digit()) && text.chars().all(|c| c.is_ascii_digit() || c == '.')
 }
 
-/// Runs in the app's own process group, so that quitting stops it.
+/// Quitting stops it.
 fn run(program: &Path, args: &[&str]) -> io::Result<String> {
-    let output = Command::new(program).args(args).stdin(Stdio::null()).output()?;
+    let output = process::output(Command::new(program).args(args).stdin(Stdio::null()))?;
     if !output.status.success() {
         let errors = String::from_utf8_lossy(&output.stderr);
         return Err(io::Error::other(format!("{}: {}", output.status, errors.trim())));

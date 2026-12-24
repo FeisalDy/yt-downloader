@@ -1,18 +1,20 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read};
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use std::{mem, thread};
 
-use rustix::process::{Pid, Signal, kill_process_group};
 use serde::{Deserialize, Serialize};
 
+use crate::platform::process::{self, Group};
+use crate::storage;
 use crate::yt_dlp::{self, YtDlp};
 
 const ADULT_AGE: u32 = 18;
+/// Keeps a title such as "NUL" from being the name of a device on Windows.
+const NAME_PREFIX: &str = "_";
 const RETRY_DELAYS: [Duration; 3] =
     [Duration::from_secs(5), Duration::from_secs(15), Duration::from_secs(30)];
 
@@ -71,8 +73,8 @@ pub enum Event {
     Progress(u8),
 }
 
-/// Process groups of every running yt-dlp.
-static RUNNING: Mutex<Vec<Pid>> = Mutex::new(Vec::new());
+/// Every running yt-dlp.
+static RUNNING: Mutex<Vec<Group>> = Mutex::new(Vec::new());
 
 /// Held so that one Download does not remove the shared folder while another creates its own in it.
 static CHANGING_PARTIALS: Mutex<()> = Mutex::new(());
@@ -81,7 +83,7 @@ static CHANGING_PARTIALS: Mutex<()> = Mutex::new(());
 pub fn stop_for_quit() {
     let running = RUNNING.lock().unwrap();
     for group in running.iter() {
-        let _ = kill_process_group(*group, Signal::TERM);
+        group.stop();
     }
     // never unlocked, or `download` would take this for a failure and remove the partial file
     mem::forget(running);
@@ -94,7 +96,7 @@ pub struct Cancel(Arc<(Mutex<CancelState>, Condvar)>);
 #[derive(Debug, Default)]
 struct CancelState {
     cancelled: bool,
-    running: Option<Pid>,
+    running: Option<Group>,
 }
 
 impl Cancel {
@@ -102,8 +104,8 @@ impl Cancel {
         let (state, changed) = &*self.0;
         let mut state = state.lock().unwrap();
         state.cancelled = true;
-        if let Some(group) = state.running {
-            let _ = kill_process_group(group, Signal::TERM);
+        if let Some(group) = &state.running {
+            group.stop();
         }
         changed.notify_all();
     }
@@ -112,27 +114,25 @@ impl Cancel {
         self.0.0.lock().unwrap().cancelled
     }
 
-    /// Starts yt-dlp in its own process group, so that whatever it starts can be stopped with it.
-    fn spawn(&self, command: &mut Command) -> Result<(Child, Pid), Failure> {
+    /// Starts yt-dlp so that it can be cancelled, together with whatever it starts.
+    fn spawn(&self, command: &mut Command) -> Result<(Child, Group), Failure> {
         let mut running = RUNNING.lock().unwrap();
         let mut state = self.0.0.lock().unwrap();
         if state.cancelled {
             return Err(Failure::CANCELLED);
         }
-        let child = command.process_group(0).spawn().map_err(|e| {
+        let (child, group) = Group::spawn(command).map_err(|e| {
             eprintln!("cannot run yt-dlp: {e}");
             Failure::permanent("yt-dlp cannot be started")
         })?;
-        let group = Pid::from_child(&child);
-        running.push(group);
-        state.running = Some(group);
+        running.push(group.clone());
+        state.running = Some(group.clone());
         Ok((child, group))
     }
 
-    /// Has to be called before waiting for the process, because afterwards the system may give the
-    /// same id to another one.
-    fn forget(&self, group: Pid) {
-        RUNNING.lock().unwrap().retain(|running| *running != group);
+    /// Has to be called before waiting for the process, after which its group must not be stopped.
+    fn forget(&self, group: &Group) {
+        RUNNING.lock().unwrap().retain(|running| running != group);
         self.0.0.lock().unwrap().running = None;
     }
 
@@ -155,6 +155,8 @@ impl Failure {
     const LIVE: Self = Self::permanent("Live and upcoming videos cannot be downloaded");
     const OFFLINE: Self = Self::temporary("No internet connection");
     const AGE_RESTRICTED: Self = Self::permanent("This video is age-restricted");
+    const DISK_FULL: Self = Self::permanent("The disk is full");
+    const NOT_WRITABLE: Self = Self::permanent("The download folder cannot be written to");
 
     const fn permanent(reason: &'static str) -> Self {
         Self { reason, temporary: false }
@@ -186,14 +188,16 @@ impl Failure {
             "recording is not available", "has been removed", "been terminated"])
         {
             Self::permanent("This video is unavailable")
-        } else if has(&["no space left"]) {
-            Self::permanent("The disk is full")
-        } else if has(&["permission denied", "read-only file system"]) {
-            Self::permanent("The download folder cannot be written to")
+        } else if has(&["no space left", "winerror 112]"]) {
+            Self::DISK_FULL
+        } else if has(&["permission denied", "read-only file system", "winerror 5]"]) {
+            Self::NOT_WRITABLE
         } else if has(&["not a bot"]) {
             Self::temporary("YouTube is refusing downloads right now")
         } else if has(&["failed to resolve", "network is unreachable", "no route to host",
-            "connection refused", "connection reset", "timed out"])
+            "connection refused", "connection reset", "timed out",
+            // the same on Windows, which describes them in the user's language
+            "winerror 10051]", "winerror 10054]", "winerror 10060]", "winerror 10061]", "winerror 10065]"])
         {
             Self::OFFLINE
         } else {
@@ -205,7 +209,12 @@ impl Failure {
 impl From<io::Error> for Failure {
     fn from(error: io::Error) -> Self {
         eprintln!("{error}");
-        Self::from_output(&error.to_string())
+        // the text is in the user's language on Windows
+        match error.kind() {
+            io::ErrorKind::StorageFull => Self::DISK_FULL,
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => Self::NOT_WRITABLE,
+            _ => Self::from_output(&error.to_string()),
+        }
     }
 }
 
@@ -275,7 +284,7 @@ pub fn remove_partial(folder: &Path, video_id: &str, format: Format) {
 
 fn remove_partial_named(folder: &Path, name: &str) {
     let partials = partials(folder);
-    let _ = fs::remove_dir_all(partials.join(name));
+    let _ = storage::retried(|| fs::remove_dir_all(partials.join(name)));
     let _changing = CHANGING_PARTIALS.lock().unwrap();
     // fails while other Downloads have partial files
     let _ = fs::remove_dir(partials);
@@ -315,6 +324,29 @@ fn with_retries<T>(
     }
 }
 
+/// How much of the title fits in the name of a file in this folder.
+fn title_bytes(partial: &Path) -> usize {
+    if cfg!(windows) {
+        // most programs only open paths of up to 259 characters; yt-dlp adds at most some 40, for
+        // example ".f137.mp4.part-Frag123.part"
+        let folder = partial.as_os_str().to_string_lossy().encode_utf16().count();
+        219usize.saturating_sub(folder).clamp(20, 200)
+    } else {
+        // leaves room for the resolution and number within the 255 bytes a file name may have
+        200
+    }
+}
+
+/// Whether Windows takes a file with this name for a device, whatever comes after the first dot.
+fn is_device(name: &str) -> bool {
+    let name = name.split('.').next().unwrap_or_default().trim_end().to_uppercase();
+    if let Some(port) = name.strip_prefix("COM").or_else(|| name.strip_prefix("LPT")) {
+        let mut number = port.chars();
+        return matches!((number.next(), number.next()), (Some('0'..='9' | '¹' | '²' | '³'), None));
+    }
+    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&name.as_str())
+}
+
 fn fetch(
     yt_dlp: &YtDlp,
     video_id: &str,
@@ -340,8 +372,9 @@ fn fetch(
         .args(["--match-filters", &format!("!is_live & age_limit <? {ADULT_AGE}")])
         // a filtered video is not an error to yt-dlp, so this tells why there is no file
         .args(["--print", "pre_process:access %(live_status)s %(age_limit|0)s"])
-        // leaves room for the resolution and number within the 255 bytes a file name may have
-        .args(["--output", "%(title).200B.%(ext)s"])
+        .args(["--output", &format!("{NAME_PREFIX}%(title).{}B.%(ext)s", title_bytes(partial))])
+        // or on Windows it would leave out what the user's language does not have
+        .args(["--encoding", "utf-8"])
         .arg("--write-thumbnail")
         .args(["--progress", "--newline"])
         .args(["--progress-template", "download:progress %(progress.status)s %(progress.downloaded_bytes|0)s"])
@@ -382,11 +415,11 @@ fn fetch(
     let mut output = YtDlpOutput::new(partial, on_event);
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
-            output.read(&String::from_utf8_lossy(&line));
+            output.read(String::from_utf8_lossy(&line).trim_end_matches('\r'));
         }
     }
 
-    cancel.forget(group);
+    cancel.forget(&group);
     let status = child.wait()?;
     let errors = errors.join().unwrap_or_default();
     if cancel.is_cancelled() {
@@ -496,10 +529,12 @@ impl<'a, F: FnMut(Event)> YtDlpOutput<'a, F> {
     fn fetched(self, format: Format) -> Option<Fetched> {
         let file = self.file?;
         let title = file.file_stem()?.to_string_lossy();
+        let title = title.strip_prefix(NAME_PREFIX).unwrap_or(&title);
         let name = match format {
             Format::Video => format!("{title} [{}p]", self.resolution?),
-            Format::Audio => title.into_owned(),
+            Format::Audio => title.to_owned(),
         };
+        let name = if cfg!(windows) && is_device(&name) { format!("{NAME_PREFIX}{name}") } else { name };
         Some(Fetched { file, name })
     }
 }
@@ -518,14 +553,14 @@ fn refusal(printed: &str) -> Option<Failure> {
 
 /// Shrinks the thumbnail yt-dlp saved. Done here because yt-dlp fails the whole video if this fails.
 fn read_thumbnail(partial: &Path) -> Option<Vec<u8>> {
-    let output = Command::new("ffmpeg")
+    let mut command = Command::new("ffmpeg");
+    command
         .args(["-v", "error", "-i"])
         .arg(find_thumbnail(partial)?)
         // twice the size shown in the window, for high-resolution screens
         .args(["-vf", "scale=240:-2", "-frames:v", "1", "-c:v", "png", "-f", "image2pipe", "-"])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
+        .stdin(Stdio::null());
+    let output = process::output(&mut command).ok()?;
     output.status.success().then_some(output.stdout)
 }
 
@@ -551,9 +586,10 @@ fn publish(fetched: &Fetched, folder: &Path) -> io::Result<PathBuf> {
             n => format!("{name} ({n}).{extension}"),
         });
         // creating the file first claims the name; the rename then only replaces our own empty file
-        match File::create_new(&target) {
-            Ok(_) => {
-                fs::rename(&fetched.file, &target).inspect_err(|_| {
+        // closed right away, because Windows does not replace an open file
+        match File::create_new(&target).map(drop) {
+            Ok(()) => {
+                storage::retried(|| fs::rename(&fetched.file, &target)).inspect_err(|_| {
                     let _ = fs::remove_file(&target);
                 })?;
                 return Ok(target);
@@ -644,6 +680,38 @@ mod tests {
             }
         });
         fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
+    fn a_title_that_starts_with_the_name_of_a_device_is_saved() {
+        let folder = std::env::temp_dir().join(format!("yt-downloader-device-{}", std::process::id()));
+        let partial = folder.join(".partial");
+        fs::create_dir_all(&partial).unwrap();
+        for (format, line, saved) in [
+            (Format::Video, "file _Aux. cable test.mp4", "Aux. cable test [1080p].mp4"),
+            (Format::Audio, "file _NUL.m4a", "NUL.m4a"),
+        ] {
+            let mut output = YtDlpOutput::new(&partial, |_| {});
+            output.read("resolution 1920 1080");
+            output.read(line);
+            let fetched = output.fetched(format).unwrap();
+            fs::write(&fetched.file, "video").unwrap();
+            let file = publish(&fetched, &folder).unwrap();
+            let prefix = if cfg!(windows) { NAME_PREFIX } else { "" };
+            assert_eq!(file, folder.join(format!("{prefix}{saved}")));
+            assert_eq!(fs::read_to_string(file).unwrap(), "video");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn names_that_windows_takes_for_devices_are_recognised() {
+        for name in ["NUL", "con", "Aux.", "COM1", "lpt³", "nul .live", "CONIN$"] {
+            assert!(is_device(name), "{name}");
+        }
+        for name in ["NULL", "Con Air", "COM", "COM10", "communication", "", "日本語"] {
+            assert!(!is_device(name), "{name}");
+        }
     }
 
     // the outputs are shortened copies of what yt-dlp 2026.12.12 printed

@@ -1,8 +1,10 @@
 //! Clicks through the window without a display. Run by tests/run.sh, which puts a stand-in xdg-open on PATH.
-use std::ffi::OsStr;
+use std::ffi::OsString;
 use std::fs;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
+use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
+#[cfg(windows)]
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
@@ -14,7 +16,7 @@ use iced::{Task, window};
 use iced_test::runtime::{Action, task};
 use iced_test::{selector, simulator};
 use yt_downloader::app::{App, Message, StartedDownload};
-use yt_downloader::autostart::Autostart;
+use yt_downloader::platform::autostart::Autostart;
 use yt_downloader::engine::{Event, Format, Quality};
 use yt_downloader::notifications::{About, Notification};
 
@@ -234,6 +236,7 @@ fn the_history_survives_a_restart_until_a_row_is_removed() {
 }
 
 #[test]
+#[cfg_attr(windows, ignore = "would open a video player")]
 fn a_completed_download_opens_its_file_and_folder() {
     let data = empty_folder("open");
     let folder = data.join("videos");
@@ -595,8 +598,11 @@ fn a_finished_download_opens_its_folder_from_the_notification() {
     assert_eq!(buttons.len(), 1);
     let (label, message) = buttons.remove(0);
     assert_eq!(label, "Open folder");
-    running.send(message);
-    assert!(appears(&data.join("videos.opened")));
+    // would open Explorer
+    if cfg!(unix) {
+        running.send(message);
+        assert!(appears(&data.join("videos.opened")));
+    }
 }
 
 #[test]
@@ -779,8 +785,12 @@ fn closing_the_folder_dialog_changes_nothing() {
 fn a_folder_that_cannot_be_written_to_is_refused_with_a_message() {
     let data = empty_folder("folder-refused");
     let locked = data.join("locked");
-    fs::create_dir_all(&locked).unwrap();
-    fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    // on Windows a missing folder has to do, because folders there cannot be made read-only like this
+    #[cfg(unix)]
+    {
+        fs::create_dir_all(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o555)).unwrap();
+    }
     let mut running = start(&data);
     running.click("Settings");
 
@@ -827,10 +837,20 @@ fn a_retry_without_a_partial_file_uses_the_new_folder() {
     assert_eq!(running.started.try_recv().unwrap().folder, new);
 }
 
+#[cfg(unix)]
+fn not_unicode() -> OsString {
+    OsString::from_vec(b"caf\xe9".to_vec())
+}
+
+#[cfg(windows)]
+fn not_unicode() -> OsString {
+    OsString::from_wide(&[0xd800])
+}
+
 #[test]
 fn a_folder_whose_name_cannot_be_stored_is_refused() {
     let data = empty_folder("folder-name");
-    let folder = data.join(OsStr::from_bytes(b"caf\xe9"));
+    let folder = data.join(not_unicode());
     fs::create_dir_all(&folder).unwrap();
     let mut running = start(&data);
     running.send(Message::FolderChosen(Ok(Some(folder))));
@@ -901,6 +921,25 @@ fn only_the_finished_notification_can_be_silenced() {
     assert_eq!(running.notified().1, "Download failed: This video is private");
 }
 
+#[cfg(windows)]
+#[test]
+fn the_app_starts_with_the_computer_only_when_set_to() {
+    let data = empty_folder("autostart");
+    let shortcut = data.join("config/Microsoft/Windows/Start Menu/Programs/Startup/YT Downloader.lnk");
+    let mut running = start(&data);
+    running.click("Settings");
+    assert!(!shortcut.exists());
+
+    running.click_switch("start-with-computer");
+    assert!(shortcut.exists());
+
+    let mut running = start(&data);
+    running.click("Settings");
+    running.click_switch("start-with-computer");
+    assert!(!shortcut.exists());
+}
+
+#[cfg(unix)]
 #[test]
 fn the_app_starts_with_the_computer_only_when_set_to() {
     let data = empty_folder("autostart");
@@ -922,6 +961,7 @@ fn the_app_starts_with_the_computer_only_when_set_to() {
     assert!(!entry.exists());
 }
 
+#[cfg(unix)]
 #[test]
 fn start_with_computer_can_be_turned_on_again_after_the_desktop_turned_it_off() {
     for off in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {

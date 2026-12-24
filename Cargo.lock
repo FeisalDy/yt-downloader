@@ -3956,6 +3956,7 @@ dependencies = [
  "url",
  "wayland-client",
  "wayland-protocols-plasma",
+ "windows",
  "wl-clipboard-rs",
  "zbus",
 ]

@@ -2,5 +2,5 @@
 use std::path::Path;
 
 fn main() {
-    println!("{:?}", yt_downloader::folder_dialog::choose(Path::new("/tmp")));
+    println!("{:?}", yt_downloader::platform::folder_dialog::choose(Path::new("/tmp")));
 }

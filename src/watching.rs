@@ -3,6 +3,13 @@ use std::sync::mpsc::Sender;
 use std::time::{Instant, SystemTime};
 use std::{fs, io};
 
+/// What Watching gets to see.
+pub struct CopiedText {
+    pub text: String,
+    /// Reading the text can take a while, so this is earlier than when it is reported.
+    pub copied: Instant,
+}
+
 #[derive(PartialEq)]
 enum State {
     On,
