@@ -1,3 +1,4 @@
+use std::ffi::OsString;
 use std::fs::{self, File, Permissions};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -132,11 +133,19 @@ impl YtDlp {
     }
 }
 
-/// The yt-dlp that came with the app, which is the first one on the `PATH`.
+/// The yt-dlp that came with the app, or the first one on the `PATH` if the app is not installed.
 pub fn shipped() -> PathBuf {
-    env::var_os("PATH")
-        .and_then(|path| env::split_paths(&path).map(|folder| folder.join(PROGRAM)).find(|file| file.is_file()))
+    env::split_paths(&search_path())
+        .map(|folder| folder.join(PROGRAM))
+        .find(|file| file.is_file())
         .unwrap_or_else(|| PROGRAM.into())
+}
+
+/// The `PATH` with the app's own folder first, where the package puts yt-dlp and Deno.
+pub fn search_path() -> OsString {
+    let path = env::var_os("PATH").unwrap_or_default();
+    let own = env::current_exe().ok().and_then(|app| app.parent().map(Path::to_owned));
+    env::join_paths(own.into_iter().chain(env::split_paths(&path))).unwrap_or(path)
 }
 
 /// Removes all but the newest version and those that Downloads still use.

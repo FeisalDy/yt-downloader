@@ -14,6 +14,7 @@ use iced::{Task, window};
 use iced_test::runtime::{Action, task};
 use iced_test::{selector, simulator};
 use yt_downloader::app::{App, Message, StartedDownload};
+use yt_downloader::autostart::Autostart;
 use yt_downloader::engine::{Event, Format, Quality};
 use yt_downloader::notifications::{About, Notification};
 
@@ -37,7 +38,8 @@ fn start_on_desktop(data: &Path, sees_copies: bool) -> Running {
     let (engine, started) = mpsc::channel();
     let (tray, paused) = mpsc::channel();
     let (notifier, notifications) = mpsc::channel();
-    let app = App::load(data.to_owned(), data.join("videos"), sees_copies, engine, tray, notifier);
+    let autostart = Autostart::new(&data.join("config"));
+    let app = App::load(data.to_owned(), data.join("videos"), autostart, sees_copies, engine, tray, notifier);
     Running { app, started, paused, notifications }
 }
 
@@ -897,6 +899,43 @@ fn only_the_finished_notification_can_be_silenced() {
     let download = running.copy("BBBBBBBBBBB");
     running.send(Message::Finished(download.id, Err("This video is private".into())));
     assert_eq!(running.notified().1, "Download failed: This video is private");
+}
+
+#[test]
+fn the_app_starts_with_the_computer_only_when_set_to() {
+    let data = empty_folder("autostart");
+    let entry = data.join("config/autostart/yt-downloader.desktop");
+    let mut running = start(&data);
+    running.click("Settings");
+    assert!(running.shows("Start with computer"));
+    assert!(!entry.exists());
+
+    running.click_switch("start-with-computer");
+    let written = fs::read_to_string(&entry).unwrap();
+    assert!(written.lines().any(|line| line == "Exec=/usr/bin/yt-downloader"));
+    // makes the desktop skip the entry once the app is uninstalled
+    assert!(written.lines().any(|line| line == "TryExec=/usr/bin/yt-downloader"));
+
+    let mut running = start(&data);
+    running.click("Settings");
+    running.click_switch("start-with-computer");
+    assert!(!entry.exists());
+}
+
+#[test]
+fn start_with_computer_can_be_turned_on_again_after_the_desktop_turned_it_off() {
+    for off in ["Hidden=true", "X-GNOME-Autostart-enabled=false"] {
+        let data = empty_folder("autostart-turned-off");
+        let entry = data.join("config/autostart/yt-downloader.desktop");
+        let mut running = start(&data);
+        running.click("Settings");
+        running.click_switch("start-with-computer");
+        let written = fs::read_to_string(&entry).unwrap();
+        fs::write(&entry, format!("{written}{off}\n")).unwrap();
+
+        running.click_switch("start-with-computer");
+        assert_eq!(fs::read_to_string(&entry).unwrap(), written, "{off}");
+    }
 }
 
 #[test]

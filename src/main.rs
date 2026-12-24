@@ -7,6 +7,7 @@ use iced::{Event, Subscription, Task, event, system, window};
 use iced::futures::channel::mpsc::{UnboundedSender, unbounded};
 use rustix::process::{Signal, kill_current_process_group, setpgid};
 use yt_downloader::app::{App, Message, StartedDownload};
+use yt_downloader::autostart::Autostart;
 use yt_downloader::clipboard::{Clipboard, CopiedText};
 use yt_downloader::instance::Instance;
 use yt_downloader::yt_dlp::{self, YtDlp};
@@ -32,6 +33,7 @@ fn run() -> Result<(), Box<dyn Error>> {
         .ok_or("cannot find the home folder")?
         .join("YT Downloader");
     let data = dirs::data_dir().ok_or("cannot find the data folder")?.join("yt-downloader");
+    let autostart = Autostart::new(&dirs::config_dir().ok_or("cannot find the settings folder")?);
     let clipboard = Clipboard::connect()?;
     let yt_dlp = Arc::new(YtDlp::load(&data, yt_dlp::shipped()));
     let (messages, inbox) = unbounded();
@@ -87,7 +89,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 
     // iced asks for a function it could call again, but calls it once
     let tasks = Task::batch([Task::stream(inbox), system::theme().map(Message::SystemTheme)]);
-    let start = Cell::new(Some((App::load(data, folder, sees_copies, engine, tray, notifier), tasks)));
+    let start = Cell::new(Some((App::load(data, folder, autostart, sees_copies, engine, tray, notifier), tasks)));
     iced::daemon(move || start.take().expect("iced starts once"), App::update, App::view)
         .title("YT Downloader")
         .theme(App::theme)

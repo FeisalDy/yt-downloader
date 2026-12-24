@@ -1,0 +1,28 @@
+name: CI
+on:
+  pull_request:
+    paths-ignore: ["docs/**", "**.md"]
+  workflow_dispatch:
+permissions:
+  contents: read
+# a newer push makes the run for the earlier one useless
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [cargo, kde, gnome, deb]
+    steps:
+      - uses: actions/checkout@v4
+      - run: tests/run.sh ${{ matrix.part }}
+      - if: matrix.part == 'deb'
+        uses: actions/upload-artifact@v4
+        with:
+          name: yt-downloader-deb
+          path: target/deb/yt-downloader.deb
+          if-no-files-found: error

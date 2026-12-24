@@ -14,6 +14,7 @@ use iced::futures::channel::oneshot;
 use iced::theme::{self, Theme};
 use iced::{Center, Element, Fill, Size, Task, clipboard, window};
 
+use crate::autostart::Autostart;
 use crate::downloads::{Download, Downloads, Id, State};
 use crate::engine::{Cancel, Event, Format, Quality};
 use crate::folder_dialog;
@@ -77,11 +78,13 @@ pub enum Message {
     SetDownloadsAtOnce(usize),
     SetQuitOnClose(bool),
     SetNotifyFinished(bool),
+    SetStartWithComputer(bool),
 }
 
 pub struct App {
     downloads: Downloads,
     settings: Settings,
+    autostart: Autostart,
     watching: Watching,
     engine: Sender<StartedDownload>,
     // what the engine has yet to finish, also if cancelled, with the video and format of each
@@ -106,6 +109,7 @@ impl App {
     pub fn load(
         data: PathBuf,
         default_folder: PathBuf,
+        autostart: Autostart,
         sees_copies: bool,
         engine: Sender<StartedDownload>,
         tray: Sender<bool>,
@@ -117,6 +121,7 @@ impl App {
         let mut app = Self {
             downloads,
             settings,
+            autostart,
             watching,
             engine,
             running: HashMap::new(),
@@ -295,6 +300,7 @@ impl App {
             }
             Message::SetQuitOnClose(quit) => self.settings.set_quit_on_close(quit),
             Message::SetNotifyFinished(notify) => self.settings.set_notify_finished(notify),
+            Message::SetStartWithComputer(on) => self.autostart.set(on),
         }
         Task::none()
     }
@@ -432,6 +438,7 @@ impl App {
             .map(|limit| choice(limit.to_string(), limit, settings.downloads_at_once(), Message::SetDownloadsAtOnce));
         let close = [("Keep running", false), ("Quit", true)]
             .map(|(label, value)| choice(label, value, settings.quit_on_close(), Message::SetQuitOnClose));
+        let autostart = toggler(self.autostart.is_on()).on_toggle(Message::SetStartWithComputer);
         let notify = toggler(settings.notify_finished()).on_toggle(Message::SetNotifyFinished);
         let rows = column![
             setting("Download folder", column![folder, change, error].spacing(8)),
@@ -439,6 +446,7 @@ impl App {
             setting("Maximum quality", row(quality).spacing(8)),
             setting("Downloads at once", row(at_once).spacing(8)),
             setting("Close button", row(close).spacing(8)),
+            setting("Start with computer", container(autostart).id("start-with-computer")),
             setting("Notify when finished", container(notify).id("notify-finished")),
         ];
         scrollable(rows.spacing(20).padding([0, 20])).width(Fill).height(Fill).into()
