@@ -36,8 +36,7 @@ check "the new version is installed" bash -c '[[ $(dpkg-query -W -f "\${Version}
 
 linked_libraries() { local out; out=$(ldd $own/yt-downloader) && ! grep "not found" <<<"$out"; }
 check "every linked library is there" linked_libraries
-for library in libX11.so.6 libX11-xcb.so.1 libXcursor.so.1 libXi.so.6 libxcb.so.1 libxkbcommon.so.0 \
-  libxkbcommon-x11.so.0 libwayland-client.so.0; do
+for library in libwayland-client.so.0 libxkbcommon.so.0; do
   check "$library is there" bash -c "ldconfig -p | grep -F '$library '"
 done
 check "yt-dlp runs" as_user $own/yt-dlp --version
@@ -50,7 +49,7 @@ done
 
 # only now, so that nothing above works because of these
 apt-get install -y -qq --no-install-recommends systemd desktop-file-utils librsvg2-bin fonts-dejavu-core \
-  dbus xvfb xclip x11-utils >/dev/null 2>&1
+  dbus sway wl-clipboard >/dev/null 2>&1
 check "the menu entry is valid" desktop-file-validate /usr/share/applications/yt-downloader.desktop
 check "the menu entry is named YT Downloader" grep -qx "Name=YT Downloader" /usr/share/applications/yt-downloader.desktop
 check "the icon can be drawn" rsvg-convert -w 128 /usr/share/icons/hicolor/scalable/apps/yt-downloader.svg -o /tmp/icon.png
@@ -66,9 +65,16 @@ started_at_login() { grep -rhs '^ExecStart=' /tmp/units | grep -F /usr/bin/yt-do
 login
 check "the desktop starts the app at login" started_at_login
 
-as_user Xvfb :5 -screen 0 1280x720x24 >/dev/null 2>&1 &
-eventually 20 test -S /tmp/.X11-unix/X5
-in_session() { as_user DISPLAY=:5 XDG_SESSION_TYPE=x11 "$@"; }
+# a small Wayland desktop without a screen, which lets background apps see copies like KDE does
+install -d -m 700 -o user /run/user-session
+echo "xwayland disable" > /tmp/sway.conf
+in_session() {
+  as_user XDG_RUNTIME_DIR=/run/user-session XDG_SESSION_TYPE=wayland WAYLAND_DISPLAY=wayland-1 \
+    SWAYSOCK=/run/user-session/sway.sock "$@"
+}
+in_session env -u WAYLAND_DISPLAY WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1 \
+  sway -c /tmp/sway.conf >/tmp/sway.log 2>&1 &
+check "the Wayland session starts" eventually 20 in_session swaymsg -t get_version
 # these must not be used instead of the ones in the package
 mkdir /tmp/others
 for program in yt-dlp deno; do
@@ -77,14 +83,16 @@ done
 chmod 755 /tmp/others/*
 in_session PATH="/tmp/others:$PATH" dbus-run-session -- /usr/bin/yt-downloader >/tmp/app.log 2>&1 &
 running() { pgrep -u user -f '^/usr/bin/yt-downloader' >/dev/null; }
-window() { in_session xwininfo -root -tree 2>/dev/null | grep -q '"YT Downloader"'; }
+windows() { in_session swaymsg -rt get_tree; }
+window() { windows | grep -q '"name": "YT Downloader"'; }
+no_window() { local out; out=$(windows) && ! grep '"name": "YT Downloader"' <<<"$out"; }
 sleep 3
 check "the app runs" running
-check "it starts without a window" bash -c "! DISPLAY=:5 xwininfo -root -tree | grep '\"YT Downloader\"'"
+check "it starts without a window" no_window
 in_session timeout 10 /usr/bin/yt-downloader
 check "opening it again shows the window" eventually 20 window
 
-printf https://youtu.be/jNQXAC9IVRw | in_session xclip -selection clipboard >/dev/null 2>&1
+in_session wl-copy https://youtu.be/jNQXAC9IVRw >/dev/null 2>\&1
 video() { compgen -G "/home/user/Downloads/YT Downloader/Me at the zoo*.mp4" >/dev/null; }
 # youtube refuses the machines of github
 if [[ -z ${CI:-} ]]; then

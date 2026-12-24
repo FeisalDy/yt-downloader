@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [cargo, kde, x11, gnome, deb]
+        part: [cargo, kde, gnome, deb]
     steps:
       - uses: actions/checkout@v4
       - run: tests/run.sh ${{ matrix.part }}

@@ -1,17 +1,16 @@
 #!/usr/bin/env bash
 # builds the app and target/deb/yt-downloader.deb, and runs every test in docker: unit tests, the
-# engine against YouTube, headless KDE, X11 and GNOME sessions, and the .deb on a clean Ubuntu
-# usage: tests/run.sh [cargo|kde|x11|gnome|deb]    runs only that part
-# FULL=1 also runs the tests that download the most
+# engine against YouTube, headless KDE and GNOME sessions, and the .deb on a clean Ubuntu
+# usage: tests/run.sh [cargo|kde|gnome|deb]    runs only that part
 set -euo pipefail
 cd "$(dirname "$0")/.."
-[[ ${1:-cargo} =~ ^(cargo|kde|x11|gnome|deb)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
+[[ ${1:-cargo} =~ ^(cargo|kde|gnome|deb)$ ]] || { echo "unknown part: $1" >&2; exit 2; }
 
 tag=$(sha256sum tests/Dockerfile | cut -c1-12)
 case ${1:-} in
   cargo) targets=(engine) ;;
   deb) targets=(engine clean) ;;
-  kde | x11) targets=(engine kde) ;;
+  kde) targets=(engine kde) ;;
   gnome) targets=(engine gnome) ;;
   *) targets=(engine clean kde gnome) ;;
 esac
@@ -44,15 +43,6 @@ kde_session() {
   '
 }
 
-x11_session() {
-  # kwin only gives Xwayland a place to show its screen
-  session kde '
-    export XDG_CURRENT_DESKTOP= XDG_SESSION_TYPE=x11
-    KWIN_COMPOSE=Q dbus-run-session -- kwin_wayland --virtual --no-lockscreen --exit-with-session /app/tests/x11/session.sh 2>/tmp/kwin.log
-    tail -n 15 /tmp/kwin.log | sed "s/^/kwin: /"
-  '
-}
-
 gnome_session() {
   session gnome 'dbus-run-session -- /app/tests/gnome/session.sh'
 }
@@ -67,7 +57,7 @@ deb() {
 # one after another, because they start too slowly for the tests when they share the processor
 desktops() {
   local failed=0
-  for desktop in kde x11 gnome; do
+  for desktop in kde gnome; do
     [[ ${1:-$desktop} != "$desktop" ]] || "${desktop}_session" || failed=1
   done
   return $failed
@@ -78,7 +68,6 @@ in_docker cargo build -q --release --bins --examples --tests
 [[ ${1:-deb} == deb ]] && in_docker packaging/build-deb.sh
 # youtube refuses the machines of github
 youtube=(--include-ignored)
-[[ -n ${FULL:-} ]] || youtube+=(--skip a_vertical_short --skip yt_dlp_is_updated)
 [[ -z ${CI:-} ]] || youtube=()
 pids=()
 [[ ! ${1:-} =~ ^(cargo|deb)$ ]] && { desktops "$@" & pids+=($!); }

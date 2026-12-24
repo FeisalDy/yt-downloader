@@ -8,8 +8,6 @@ use std::time::{Duration, Instant};
 use wl_clipboard_rs::paste::{self, Seat, get_mime_types};
 use wl_clipboard_rs::watch::{ClipboardEvent, ClipboardType, Watcher};
 
-mod x11;
-
 const TEXT_TYPES: [&str; 2] = ["text/plain;charset=utf-8", "text/plain"];
 const MAX_LINK_BYTES: u64 = 4096;
 const READ_TIMEOUT: Duration = Duration::from_secs(2);
@@ -23,18 +21,15 @@ pub struct CopiedText {
 }
 
 /// Reports text copied after `connect`, whichever app has focus.
-pub enum Clipboard {
-    Wayland(Watcher),
-    X11(x11::Watcher),
-}
+pub struct Clipboard(Watcher);
 
 impl Clipboard {
     /// Returns `None` on a desktop that only lets the focused app read the clipboard, like GNOME on Wayland.
     pub fn connect() -> Result<Option<Self>, Box<dyn Error>> {
-        // the same choice as the window makes
+        // the same check as the window makes
         let is_set = |name| env::var_os(name).is_some_and(|value| !value.is_empty());
         if !is_set("WAYLAND_DISPLAY") && !is_set("WAYLAND_SOCKET") {
-            return Ok(Some(Self::X11(x11::Watcher::connect()?)));
+            return Err("YT Downloader needs a Wayland session".into());
         }
         let mut watcher = match Watcher::new(ClipboardType::Regular, Seat::Unspecified) {
             Err(paste::Error::MissingProtocol { .. }) => return Ok(None),
@@ -49,16 +44,12 @@ impl Clipboard {
                 watcher.next_event()?;
             }
         }
-        Ok(Some(Self::Wayland(watcher)))
+        Ok(Some(Self(watcher)))
     }
 
     /// Waits for the next copied text. Returns `None` when the desktop session ends.
     pub fn next_text(&mut self) -> Result<Option<CopiedText>, Box<dyn Error>> {
-        let watcher = match self {
-            Self::Wayland(watcher) => watcher,
-            Self::X11(watcher) => return watcher.next_text().map(Some),
-        };
-        while let Some(event) = watcher.next_event()? {
+        while let Some(event) = self.0.next_event()? {
             let copied = Instant::now();
             let ClipboardEvent::Changed { mime_types, mut offer, .. } = event else {
                 continue;

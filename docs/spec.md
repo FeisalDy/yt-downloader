@@ -8,7 +8,6 @@ A personal desktop app that sits in the tray and downloads any YouTube video who
 |---|---|
 | KDE Wayland | Primary, built and tested first |
 | Windows | Target, but untested until we know what Smart App Control blocks |
-| X11 | Full Watching, tested in a sandbox |
 | GNOME Wayland | Limited: the clipboard is checked only when the window is opened |
 
 ## Behaviour
@@ -92,7 +91,6 @@ Open, Pause (three options) or Resume, Quit.
 
 - **UI:** Iced, pinned version, software renderer, daemon mode. See `docs/adr/0001-iced-for-the-desktop-ui.md`.
 - **Clipboard on KDE Wayland:** the `ext-data-control-v1` protocol, which reports changes without window focus.
-- **Clipboard on X11:** the XFixes extension reports every copy. Clipboard managers put text back as their own, so text seen before is ignored when it comes from the clipboard manager, or from another app after the one that had it closed.
 - **Clipboard on GNOME Wayland:** read through the window once it has the focus. This applies to every Wayland desktop without a data control protocol, not to GNOME by name.
 - **Folder dialog on Linux:** the desktop's own, through its portal (`org.freedesktop.portal.FileChooser`), so the `.deb` has to depend on `xdg-desktop-portal`.
 - **Tray on Linux:** StatusNotifierItem through `ksni`, avoiding GTK. Registration retries, because at login KDE's tray service may not be ready yet.
@@ -115,7 +113,7 @@ Each step must work before the next one starts.
 ## Unverified
 
 - Clipboard detection and the tray icon work in the KDE sandbox, but have not been tried on a real KDE machine or with links copied from a browser.
-- X11 and GNOME Wayland work in sandboxes, X11 without a window manager and GNOME without a screen. Neither has been tried on a real machine.
+- GNOME Wayland works in a sandbox without a screen, but has not been tried on a real machine.
 - Notification buttons work in the KDE sandbox, where the test has Plasma report the press. Real mouse clicks and Windows are untried (step 4).
 - The folder dialog is tested only against a stand-in portal.
 - The `.deb` is tested on Ubuntu 26.04 in a container, including what the desktop runs at login, but not with a real login.
@@ -123,4 +121,4 @@ Each step must work before the next one starts.
 
 ## Not in v1
 
-Playlists, channels, subtitles, livestreams, non-public videos, sites other than YouTube, list filters, app self-update, code signing.
+X11, playlists, channels, subtitles, livestreams, non-public videos, sites other than YouTube, list filters, app self-update, code signing.

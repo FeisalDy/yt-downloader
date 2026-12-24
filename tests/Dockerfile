@@ -23,13 +23,6 @@ RUN echo "57fb976d662123be366065e364f0f4a8924007c2988c7b1ca3b309201333cc7a  /usr
  && chmod 755 /usr/local/bin/yt-dlp && unzip -q /tmp/deno.zip -d /usr/local/bin \
  && deno --version | grep -q "^v8 $V8-"
 
-# still a clean Ubuntu: the packages that tests/deb needs are only downloaded, not installed
-FROM ubuntu:26.04 AS clean
-RUN rm /etc/apt/apt.conf.d/docker-clean && apt-get update -qq \
- && apt-get install -y -qq --download-only ffmpeg xdg-desktop-portal xdg-utils libwayland-client0 libx11-xcb1 \
-      libxcursor1 libxi6 libxkbcommon-x11-0 systemd desktop-file-utils librsvg2-bin fonts-dejavu-core dbus xvfb \
-      xclip x11-utils >/dev/null
-
 FROM ubuntu:26.04 AS kde
 RUN apt-get update -qq \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
@@ -50,3 +43,9 @@ RUN useradd --create-home tester && install -d -m 700 -o tester /run/tester
 ENV XDG_RUNTIME_DIR=/run/tester XDG_CURRENT_DESKTOP=GNOME XDG_SESSION_TYPE=wayland LANG=C.UTF-8
 USER tester
 WORKDIR /home/tester
+
+# still a clean Ubuntu: the packages that tests/deb needs are only downloaded, not installed
+FROM ubuntu:26.04 AS clean
+RUN rm /etc/apt/apt.conf.d/docker-clean && apt-get update -qq \
+ && apt-get install -y -qq --download-only ffmpeg xdg-desktop-portal xdg-utils libwayland-client0 \
+      libxkbcommon0 systemd desktop-file-utils librsvg2-bin fonts-dejavu-core dbus sway wl-clipboard >/dev/null
